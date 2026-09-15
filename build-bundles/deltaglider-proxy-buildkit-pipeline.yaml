@@ -222,3 +222,35 @@ spec:
   workspaces:
     - name: git-auth
       optional: true
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: deltaglider-proxy-buildkit-bundle-resolver-verification
+  labels:
+    pipelines.openshift.io/runtime: generic
+    pipelines.openshift.io/strategy: docker
+    pipelines.openshift.io/used-by: build-cloud
+spec:
+  description: >-
+    No-op task used only to prove that Tekton's bundle resolver can retrieve
+    this exact digest before the native pipeline is pinned by a Component.
+  steps:
+    - name: verify
+      image: ghcr.io/tektoncd/plumbing/tkn@sha256:233de6c8b8583a34c2379fa98d42dba739146c9336e8d41b66030484357481ed
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        privileged: false
+        readOnlyRootFilesystem: false
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      script: |
+        #!/bin/sh
+        set -eu
+        printf '%s\n' 'bundle resolver verification task executed'
