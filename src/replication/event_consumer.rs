@@ -266,6 +266,8 @@ pub fn spawn_event_consumer(
     state: Arc<AppState>,
 ) -> tokio::task::JoinHandle<()> {
     let instance_id = format!("event-consumer:{}", uuid::Uuid::new_v4());
+    // Its own task: a slow drain must not freeze the lag it should show.
+    super::health::spawn_refresher(config.clone(), db.clone());
     tokio::spawn(async move {
         info!(
             "Replication event consumer started: instance_id={}",
@@ -278,7 +280,6 @@ pub fn spawn_event_consumer(
 
             if !replication.enabled {
                 debug!("Event consumer skipped: replication disabled");
-                super::health::clear();
                 continue;
             }
             // Seed the cursor at the current MAX(id) on first ENABLED boot so a
@@ -311,19 +312,15 @@ pub fn spawn_event_consumer(
                 dbg.replication_try_acquire_lease(CONSUMER_LEASE_KEY, &instance_id, now, lease_ttl)
                     .unwrap_or(false)
             };
-            if acquired {
-                drain_once(&db, &state, &replication, &instance_id, now).await;
-                let dbg = db.lock().await;
-                let _ = dbg.replication_release_lease(CONSUMER_LEASE_KEY, &instance_id);
-            } else {
+            if !acquired {
                 debug!("Event consumer tick skipped: another instance holds the lease");
+                continue;
             }
-            // After the drain: what is left is the lag.
-            super::health::refresh(
-                &*db.lock().await,
-                &replication.rules,
-                current_unix_seconds(),
-            );
+
+            drain_once(&db, &state, &replication, &instance_id, now).await;
+
+            let dbg = db.lock().await;
+            let _ = dbg.replication_release_lease(CONSUMER_LEASE_KEY, &instance_id);
         }
     })
 }
@@ -451,13 +448,7 @@ async fn drain_once(
                 let _ = dbg.replication_release_lease(&rule.name, instance_id);
             }
 
-            let ok = outcome.is_ok();
-            super::health::count(
-                &rule.name,
-                "event",
-                u64::from(ok && action == KeyAction::Copy),
-                u64::from(!ok),
-            );
+            super::health::count(&rule.name, "event", 0, u64::from(outcome.is_err()));
             if let Err(err) = outcome {
                 warn!(
                     "event consumer: rule '{}' {:?} {}/{} failed: {}",
@@ -563,6 +554,7 @@ async fn apply_action(
                     // Emit ReplicationObjectCopied so the chain is observable
                     // (mirrors the reconcile worker).
                     emit_replication_copied(db, rule, key, &dest_key, outcome.bytes_copied).await;
+                    super::health::count(&rule.name, "event", 1, 0);
                     Ok(())
                 }
                 Decision::Skip { .. } => Ok(()),

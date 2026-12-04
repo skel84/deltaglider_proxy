@@ -332,6 +332,8 @@ pub async fn run_rule(
         // ConfigDb error is surfaced here (the first one wins).
         for res in object_results {
             let res = res?;
+            // Counted per page: the copies stand even if the run later fails.
+            super::health::count(&rule.name, "reconcile", res.objects_copied.max(0) as u64, 0);
             totals.objects_copied += res.objects_copied;
             totals.objects_skipped += res.objects_skipped;
             totals.bytes_copied += res.bytes_copied;
@@ -434,13 +436,8 @@ pub async fn run_rule(
     // run starts from the beginning of the prefix.
     let clear_cursor_on_clean = !hit_fatal_error;
 
-    // Before the `?`s: the objects were copied even when the run row fails to save.
-    super::health::count(
-        &rule.name,
-        "reconcile",
-        totals.objects_copied.max(0) as u64,
-        totals.errors.max(0) as u64,
-    );
+    // Before the `?`s: the errors stand even when the run row fails to save.
+    super::health::count(&rule.name, "reconcile", 0, totals.errors.max(0) as u64);
     {
         let db = db.lock().await;
         if clear_cursor_on_clean {

@@ -142,20 +142,21 @@ Auth metrics stay at zero when SigV4 is disabled.
 
 ## Replication health
 
-Per-rule health, labelled only by `rule`. The event consumer refreshes the gauges after each tick (every `replication.tick_interval`). The values are node-local: config sync carries only IAM, so each instance has its own event outbox and replication cursor, and a reconcile run or a parity audit is recorded only on the instance that ran it. Aggregate the gauges across instances with `max by (rule)` and the counters with `sum by (rule, trigger)`. A removed rule drops out of every series.
+Per-rule health, labelled only by `rule`. A background task refreshes the gauges every `replication.tick_interval`, independently of the event drain, so a slow copy does not freeze them. The values are per instance. Config sync may upload the whole config DB, but peers merge only its IAM tables, so each instance keeps its own event outbox and replication cursor, and a reconcile run or a parity audit is recorded only on the instance that ran it. Aggregate the gauges across instances with `max by (rule)` and the counters with `sum by (rule, trigger)`. A removed rule drops out of every series.
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `deltaglider_replication_pending_events` | Gauge | `rule` | Events of the rule's source past the instance's replication cursor: user objects under the source prefix, inside the globs. The cursor stops at the oldest event that is not settled for any rule, so events after a failing key count until it settles, and deletes count even when the rule does not replicate deletes. Capped at 10,000 |
-| `deltaglider_replication_oldest_pending_event_age_seconds` | Gauge | `rule` | Age of the oldest event past the cursor; 0 when nothing is pending. It grows while a held key fails, and while the instance runs the rule's reconcile (the consumer holds the rule's events until the run ends) |
+| `deltaglider_replication_pending_events` | Gauge | `rule` | Cursor-relative backlog: events past the instance's one shared replication cursor that the drain routes to the rule (user objects of the source bucket under the source prefix; include and exclude globs are applied later and do not reduce it). The cursor stops at the first event a rule failed on, so the gauge counts events every rule already handled until the failing key settles. When more than 10,000 events lie past the cursor, it reads 10,000 for every rule |
+| `deltaglider_replication_oldest_pending_event_age_seconds` | Gauge | `rule` | Age of the earliest `occurred_at` among those events; 0 when there are none. Past 10,000 events it reads the age of the earliest event in the first 10,000. It grows while a held key fails, and while the instance runs the rule's reconcile (the consumer holds the rule's events until the run ends) |
 | `deltaglider_replication_last_run_timestamp_seconds` | Gauge | `rule` | When the rule's last reconcile run finished, with any status |
 | `deltaglider_replication_last_run_errors` | Gauge | `rule` | Object errors of that run |
 | `deltaglider_replication_last_success_timestamp_seconds` | Gauge | `rule` | When a reconcile run of the rule last finished `succeeded` with no object error |
 | `deltaglider_replication_parity_timestamp_seconds` | Gauge | `rule` | When the rule's last parity audit scanned |
 | `deltaglider_replication_parity_missing_objects` | Gauge | `rule` | Source objects missing on the destination in that audit |
 | `deltaglider_replication_parity_mismatched_objects` | Gauge | `rule` | Objects whose checksum differs between source and destination in that audit |
-| `deltaglider_replication_objects_copied_total` | Counter | `rule`, `trigger` | Objects the rule copied; `trigger` is `event` or `reconcile` |
-| `deltaglider_replication_failures_total` | Counter | `rule`, `trigger` | Failures: for `event`, each failed copy or delete attempt of a key (a retried key counts again); for `reconcile`, the errors of a finished run, listing errors included |
+| `deltaglider_replication_parity_in_sync` | Gauge | `rule` | `1` when that audit found the copies in sync, else `0`. Strict: unverifiable objects and truncated scans count against it, so it can read `0` while the missing and mismatched counts are 0 |
+| `deltaglider_replication_objects_copied_total` | Counter | `rule`, `trigger` | Objects the rule copied (a skip is not a copy); `trigger` is `event` or `reconcile`. Reconcile copies count per page, so they stand when the run fails later |
+| `deltaglider_replication_failures_total` | Counter | `rule`, `trigger` | Failures: for `event`, each failed copy or delete attempt of a key (a retried key counts again); for `reconcile`, the errors of a run that reached its end, listing errors included. A run cut short by a config DB error adds none |
 
 The last-run and parity gauges are absent until the rule has run or been audited on that instance.
 

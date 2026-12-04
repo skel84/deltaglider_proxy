@@ -10,20 +10,23 @@
 //! or a parity audit records only on the node that ran it. Aggregate across
 //! instances with `max by (rule)`.
 //!
-//! The event consumer refreshes the gauges after each tick ([`refresh`]);
-//! the counters are bumped where a copy settles ([`count`]). Statics: the
-//! consumer and the worker have no `Metrics` handle.
+//! A task of its own refreshes the gauges every `replication.tick_interval`
+//! ([`spawn_refresher`]), so a slow drain cannot freeze them; the counters
+//! are bumped where a copy settles ([`count`]). Statics: the consumer and
+//! the worker have no `Metrics` handle.
 
-use super::event_consumer::{is_user_object_key, REPLICATION_LISTENER};
-use super::planner::{compile_rule_globs, normalize_prefix};
+use super::event_consumer::{match_rules, REPLICATION_LISTENER};
 use super::state_store::ParityResultRow;
+use crate::config::SharedConfig;
 use crate::config_db::ConfigDb;
 use crate::config_sections::ReplicationRule;
+use crate::event_outbox::current_unix_seconds;
 use prometheus::{IntCounterVec, IntGaugeVec, Opts, Registry};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::Mutex;
 
-/// The most backlog rows one refresh reads per rule. A larger backlog reads
-/// as this value.
+/// The most outbox rows past the cursor one refresh reads. With more, the
+/// backlog gauges saturate (see [`backlog`]).
 // ponytail: bounded scan; count exactly if alerts ever need values above it.
 pub const PENDING_SCAN_CAP: u32 = 10_000;
 
@@ -38,13 +41,13 @@ fn counter(name: &str, help: &str) -> IntCounterVec {
 pub static PENDING_EVENTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     gauge(
         "deltaglider_replication_pending_events",
-        "Outbox events of the rule's source past the replication cursor, not replicated yet (capped)",
+        "Outbox events the rule's drain routes, past the replication cursor (saturates at 10000)",
     )
 });
 pub static OLDEST_PENDING_AGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     gauge(
         "deltaglider_replication_oldest_pending_event_age_seconds",
-        "Age of the oldest pending event of the rule (0 when none)",
+        "Age of the oldest event the rule's drain routes, past the replication cursor (0 when none)",
     )
 });
 pub static LAST_RUN_TIMESTAMP: LazyLock<IntGaugeVec> = LazyLock::new(|| {
@@ -83,6 +86,12 @@ pub static PARITY_MISMATCHED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         "Objects whose checksum differs between source and destination in the last parity audit",
     )
 });
+pub static PARITY_IN_SYNC: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    gauge(
+        "deltaglider_replication_parity_in_sync",
+        "1 when the rule's last parity audit found the copies in sync (strict: unverifiable objects and truncated scans count against it)",
+    )
+});
 pub static OBJECTS_COPIED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter(
         "deltaglider_replication_objects_copied_total",
@@ -96,7 +105,7 @@ pub static FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
-fn gauges() -> [&'static IntGaugeVec; 8] {
+fn gauges() -> [&'static IntGaugeVec; 9] {
     [
         &PENDING_EVENTS,
         &OLDEST_PENDING_AGE,
@@ -106,6 +115,7 @@ fn gauges() -> [&'static IntGaugeVec; 8] {
         &PARITY_TIMESTAMP,
         &PARITY_MISSING,
         &PARITY_MISMATCHED,
+        &PARITY_IN_SYNC,
     ]
 }
 
@@ -127,11 +137,31 @@ pub fn count(rule: &str, trigger: &str, copied: u64, failed: u64) {
     FAILURES.with_label_values(&[rule, trigger]).inc_by(failed);
 }
 
-/// Clear every gauge (replication off: no rule has health to show).
-pub fn clear() {
-    for g in gauges() {
-        g.reset();
-    }
+/// Refresh the gauges every `replication.tick_interval` from the current
+/// config. Replication off: no gauge, and only configured rules keep counters.
+pub fn spawn_refresher(config: SharedConfig, db: Arc<Mutex<ConfigDb>>) {
+    tokio::spawn(async move {
+        loop {
+            let tick = {
+                let cfg = config.read().await;
+                super::scheduler::scheduler_tick(&cfg.replication)
+            };
+            tokio::time::sleep(tick).await;
+            let replication = config.read().await.replication.clone();
+            if replication.enabled {
+                refresh(
+                    &*db.lock().await,
+                    &replication.rules,
+                    current_unix_seconds(),
+                );
+            } else {
+                for g in gauges() {
+                    g.reset();
+                }
+                prune_counters(&replication.rules);
+            }
+        }
+    });
 }
 
 /// Recompute the gauges of `rules` from `db`. A read that fails leaves that
@@ -140,25 +170,23 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
     // Read everything first, then update in place: a scrape never sees the
     // gauges empty while the reads run.
     let mut values: Vec<(&IntGaugeVec, &str, i64)> = Vec::new();
-    // No cursor yet: the consumer seeds it at the newest event, so nothing
-    // is pending.
-    let cursor = db
+    // One bounded read past the cursor for every rule. No cursor yet: the
+    // consumer seeds it at the newest event, so nothing is pending.
+    let tail = db
         .listener_cursor_load_full(REPLICATION_LISTENER)
         .ok()
         .flatten()
-        .map(|c| c.last_event_id);
+        .and_then(|c| {
+            db.event_outbox_keys_since(c.last_event_id, PENDING_SCAN_CAP)
+                .ok()
+        });
     for rule in rules {
         let name = rule.name.as_str();
-        if let (true, Some(cursor)) = (rule.enabled, cursor) {
-            let prefix = normalize_prefix(&rule.source.prefix);
-            if let Ok(rows) =
-                db.event_outbox_keys_since(&rule.source.bucket, &prefix, cursor, PENDING_SCAN_CAP)
-            {
-                let (pending, oldest) = backlog(rule, &rows);
-                values.push((&PENDING_EVENTS, name, pending));
-                let age = oldest.map_or(0, |t| now.saturating_sub(t).max(0));
-                values.push((&OLDEST_PENDING_AGE, name, age));
-            }
+        if let (true, Some(rows)) = (rule.enabled, &tail) {
+            let (pending, oldest) = backlog(rule, rows, rows.len() >= PENDING_SCAN_CAP as usize);
+            values.push((&PENDING_EVENTS, name, pending));
+            let age = oldest.map_or(0, |t| now.saturating_sub(t).max(0));
+            values.push((&OLDEST_PENDING_AGE, name, age));
         }
         if let Ok(Some((finished_at, errors))) = db.replication_last_settled_run(name) {
             values.push((&LAST_RUN_TIMESTAMP, name, finished_at));
@@ -168,10 +196,11 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
             values.push((&LAST_SUCCESS_TIMESTAMP, name, at));
         }
         if let Ok(Some(row)) = db.parity_result_load(name) {
-            if let Some((at, missing, mismatched)) = parity_gauges(&row) {
-                values.push((&PARITY_TIMESTAMP, name, at));
-                values.push((&PARITY_MISSING, name, missing));
-                values.push((&PARITY_MISMATCHED, name, mismatched));
+            if let Some(p) = parity_gauges(&row) {
+                values.push((&PARITY_TIMESTAMP, name, p.at));
+                values.push((&PARITY_MISSING, name, p.missing));
+                values.push((&PARITY_MISMATCHED, name, p.mismatched));
+                values.push((&PARITY_IN_SYNC, name, i64::from(p.in_sync)));
             }
         }
     }
@@ -188,8 +217,12 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
             }
         }
     }
-    // A removed rule's counters go too (a rule re-added under its name
-    // restarts from 0, which `rate()` reads as a counter reset).
+    prune_counters(rules);
+}
+
+/// Drop the counters of rules no longer configured (a rule re-added under
+/// its name restarts from 0, which `rate()` reads as a counter reset).
+fn prune_counters(rules: &[ReplicationRule]) {
     for c in [&*OBJECTS_COPIED, &*FAILURES] {
         for (rule, trigger) in series(c) {
             if !rules.iter().any(|r| r.name == rule) {
@@ -216,42 +249,58 @@ fn series(c: &dyn prometheus::core::Collector) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Pure: how many of `rows` (`(occurred_at, key)` of the source bucket,
-/// oldest first) the rule would replicate, and the oldest one's time. Same
-/// filter as the drain and the planner: a user object under the source
-/// prefix, not excluded, and included when include globs are set.
-fn backlog(rule: &ReplicationRule, rows: &[(i64, String)]) -> (i64, Option<i64>) {
-    let prefix = normalize_prefix(&rule.source.prefix);
-    let globs = compile_rule_globs(rule).ok();
+/// Pure: of `rows` (`(occurred_at, bucket, key)` past the cursor), how many
+/// the drain routes to `rule` (the same [`match_rules`] predicate: globs are
+/// applied later, by the planner) and the earliest `occurred_at` among them.
+/// `truncated`: more rows lie past the read window, so the true backlog is
+/// unknown and the gauges saturate: the cap, and the earliest time of the
+/// whole window (the shared cursor is held at least that long).
+fn backlog(
+    rule: &ReplicationRule,
+    rows: &[(i64, String, String)],
+    truncated: bool,
+) -> (i64, Option<i64>) {
     let mut pending = 0i64;
-    let mut oldest = None;
-    for (at, key) in rows {
-        let in_scope = is_user_object_key(key)
-            && key.starts_with(&prefix)
-            && globs.as_ref().is_some_and(|(inc, exc)| {
-                !exc.is_match(key) && (inc.is_empty() || inc.is_match(key))
-            });
-        if in_scope {
+    let mut oldest: Option<i64> = None;
+    for (at, bucket, key) in rows {
+        if truncated || !match_rules(std::slice::from_ref(rule), bucket, key).is_empty() {
+            oldest = Some(oldest.map_or(*at, |o| o.min(*at)));
             pending += 1;
-            oldest.get_or_insert(*at);
         }
+    }
+    if truncated {
+        pending = i64::from(PENDING_SCAN_CAP);
     }
     (pending, oldest)
 }
 
-/// Pure: `(scanned_at, missing_on_dest, checksum_mismatch)` of a settled
-/// audit; `None` before the first verdict.
-fn parity_gauges(row: &ParityResultRow) -> Option<(i64, i64, i64)> {
-    /// The two counts of a `ParityOutcome` the gauges show.
+#[derive(Debug, PartialEq)]
+struct Parity {
+    at: i64,
+    missing: i64,
+    mismatched: i64,
+    in_sync: bool,
+}
+
+/// Pure: the gauges of a settled audit; `None` before the first verdict.
+fn parity_gauges(row: &ParityResultRow) -> Option<Parity> {
+    /// The fields of a `ParityOutcome` the gauges show.
     #[derive(serde::Deserialize)]
-    struct Counts {
+    struct Outcome {
         missing_on_dest: u64,
         checksum_mismatch: u64,
+        #[serde(default)]
+        in_sync: bool,
     }
     let at = row.scanned_at?;
-    let c: Counts = serde_json::from_str(row.outcome_json.as_deref()?).ok()?;
+    let o: Outcome = serde_json::from_str(row.outcome_json.as_deref()?).ok()?;
     let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-    Some((at, n(c.missing_on_dest), n(c.checksum_mismatch)))
+    Some(Parity {
+        at,
+        missing: n(o.missing_on_dest),
+        mismatched: n(o.checksum_mismatch),
+        in_sync: o.in_sync,
+    })
 }
 
 #[cfg(test)]
@@ -272,26 +321,34 @@ mod tests {
         r
     }
 
-    fn rows(keys: &[(i64, &str)]) -> Vec<(i64, String)> {
-        keys.iter().map(|(t, k)| (*t, k.to_string())).collect()
+    fn rows(keys: &[(i64, &str, &str)]) -> Vec<(i64, String, String)> {
+        keys.iter()
+            .map(|(t, b, k)| (*t, b.to_string(), k.to_string()))
+            .collect()
     }
 
     #[test]
-    fn backlog_counts_only_keys_the_drain_would_replicate() {
+    fn backlog_counts_the_keys_the_drain_routes_to_the_rule() {
         let rows = rows(&[
-            (10, "other/a"),              // outside the prefix
-            (11, "fw/dir/"),              // directory marker
-            (12, "fw/a.bin"),             // pending, oldest in scope
-            (13, "fw/skip.tmp"),          // excluded by glob
-            (14, "fw/.deltaglider/x.db"), // internal
-            (15, "fw/b.bin"),
+            (10, "releases", "other/a"),              // outside the prefix
+            (11, "releases", "fw/dir/"),              // directory marker
+            (13, "releases", "fw/a.bin"),             // routed
+            (9, "elsewhere", "fw/x"),                 // another bucket
+            (12, "releases", "fw/skip.tmp"),          // routed: globs are the planner's
+            (14, "releases", "fw/.deltaglider/x.db"), // internal
+            (8, "releases", "fw/b.bin"),              // routed, earliest (a late batch row)
         ]);
-        assert_eq!(backlog(&rule("fw", &["**/*.tmp"]), &rows), (2, Some(12)));
-        assert_eq!(backlog(&rule("", &[]), &rows), (4, Some(10)));
-        assert_eq!(backlog(&rule("none", &[]), &rows), (0, None));
-        let mut only_bins = rule("", &[]);
-        only_bins.include_globs = vec!["**/*.bin".into()];
-        assert_eq!(backlog(&only_bins, &rows), (2, Some(12)));
+        assert_eq!(
+            backlog(&rule("fw", &["**/*.tmp"]), &rows, false),
+            (3, Some(8))
+        );
+        assert_eq!(backlog(&rule("", &[]), &rows, false), (4, Some(8)));
+        assert_eq!(backlog(&rule("none", &[]), &rows, false), (0, None));
+        // Past the read window the gauges saturate.
+        assert_eq!(
+            backlog(&rule("none", &[]), &rows, true),
+            (i64::from(PENDING_SCAN_CAP), Some(8))
+        );
     }
 
     fn has_series(g: &IntGaugeVec, name: &str) -> bool {
@@ -379,7 +436,7 @@ mod tests {
             .chain(FAILURES.desc())
             .map(|d| d.fq_name.clone())
             .collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
         for name in names {
             assert!(
                 doc.contains(&format!("`{name}`")),
@@ -401,6 +458,19 @@ mod tests {
         let json = r#"{"rule_name":"r","source_bucket":"a","dest_bucket":"b",
             "source_objects":5,"dest_objects":3,"matched":2,"missing_on_dest":3,
             "orphan_on_dest":0,"checksum_mismatch":1,"unverifiable":0,"truncated":false}"#;
-        assert_eq!(parity_gauges(&row(Some(9), Some(json))), Some((9, 3, 1)));
+        assert_eq!(
+            parity_gauges(&row(Some(9), Some(json))),
+            Some(Parity {
+                at: 9,
+                missing: 3,
+                mismatched: 1,
+                in_sync: false
+            })
+        );
+        let clean = json.replace(
+            r#""truncated":false"#,
+            r#""truncated":false,"in_sync":true"#,
+        );
+        assert!(parity_gauges(&row(Some(9), Some(&clean))).unwrap().in_sync);
     }
 }
