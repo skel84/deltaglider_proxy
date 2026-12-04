@@ -388,6 +388,10 @@ mod tests {
         };
         db.replication_finish_run(bad, NAME, "succeeded", 310, totals, 0)
             .unwrap();
+        // Same-second retry: the newer row wins the finish-time tie.
+        let retry = db.replication_begin_run(NAME, 310, "scheduler").unwrap();
+        db.replication_finish_run(retry, NAME, "failed", 310, Default::default(), 0)
+            .unwrap();
 
         refresh(&db, std::slice::from_ref(&r), 400);
         let get = |g: &IntGaugeVec| g.with_label_values(&[NAME]).get();
@@ -398,7 +402,7 @@ mod tests {
             3
         );
         assert_eq!(get(&LAST_RUN_TIMESTAMP), 310);
-        assert_eq!(get(&LAST_RUN_ERRORS), 2);
+        assert_eq!(get(&LAST_RUN_ERRORS), 0);
         assert_eq!(get(&LAST_SUCCESS_TIMESTAMP), 210);
 
         // Past event 1, only `b` is pending.

@@ -336,10 +336,10 @@ impl ConfigDb {
             .conn
             .query_row(
                 "SELECT finished_at, errors FROM (
-                    SELECT finished_at, errors FROM replication_run_history
-                     WHERE rule_name = ?1 ORDER BY started_at DESC LIMIT ?2)
+                    SELECT id, finished_at, errors FROM replication_run_history
+                     WHERE rule_name = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2)
                  WHERE finished_at IS NOT NULL
-                 ORDER BY finished_at DESC LIMIT 1",
+                 ORDER BY finished_at DESC, id DESC LIMIT 1",
                 params![rule_name, HEALTH_HISTORY_WINDOW],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -356,7 +356,7 @@ impl ConfigDb {
         Ok(self.conn.query_row(
             "SELECT MAX(finished_at) FROM (
                 SELECT finished_at, status, errors FROM replication_run_history
-                 WHERE rule_name = ?1 ORDER BY started_at DESC LIMIT ?2)
+                 WHERE rule_name = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2)
              WHERE status = 'succeeded' AND errors = 0",
             params![rule_name, HEALTH_HISTORY_WINDOW],
             |r| r.get(0),
