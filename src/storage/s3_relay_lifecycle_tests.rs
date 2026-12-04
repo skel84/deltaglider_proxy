@@ -18,6 +18,14 @@ fn relay_adapter(
     backend: S3Backend,
     dir: &std::path::Path,
 ) -> crate::s3_adapter_s3s::DeltaGliderS3Service {
+    relay_adapter_profile(backend, dir, crate::multipart::NativeMultipartProfile::LargeBackup)
+}
+
+fn relay_adapter_profile(
+    backend: S3Backend,
+    dir: &std::path::Path,
+    profile: crate::multipart::NativeMultipartProfile,
+) -> crate::s3_adapter_s3s::DeltaGliderS3Service {
     use crate::{
         api::handlers::AppState,
         storage::{EncryptingBackend, EncryptionConfig},
@@ -44,7 +52,7 @@ fn relay_adapter(
         engine: arc_swap::ArcSwap::from_pointee(engine),
         multipart: Arc::new(
             crate::multipart::MultipartStore::new(64 * 1024 * 1024)
-                .with_large_spool(dir)
+                .with_native_spool(dir, profile)
                 .unwrap(),
         ),
         metrics: Arc::new(crate::metrics::Metrics::new()),
@@ -281,8 +289,7 @@ async fn relay_completion_capacity_rejection_releases_only_unexecuted_replay() {
     assert_eq!(service.state().multipart.in_flight_bytes(), 8);
     assert_eq!(service.state().multipart.count_uploads(), 1);
     drop(permit);
-    service
-        .complete_multipart_upload(make_request())
+    settle(service.complete_multipart_upload(make_request()).await)
         .await
         .unwrap();
     assert!(
@@ -358,14 +365,14 @@ async fn relay_owned_client_drop_holds_create_abort_expiry_reservations() {
     let _ = server.await;
 }
 
-async fn generated_relay_integrity(size: u64) {
+async fn generated_relay_integrity(size: u64, profile: crate::multipart::NativeMultipartProfile) {
     use s3s::S3;
     use sha2::{Digest, Sha256};
     let (mut backend, remote, server) = relay_fixture().await;
     backend.native_encryption = NativeEncryptionConfig::SseS3;
     remote.lock().await.digest_only = true;
     let dir = crate::multipart::test_spool_dir();
-    let service = relay_adapter(backend, dir.path());
+    let service = relay_adapter_profile(backend, dir.path(), profile);
     let id = relay_create(&service, "archive.gz").await;
     let chunk = Bytes::from(
         (0..16 * 1024 * 1024)
@@ -398,10 +405,13 @@ async fn generated_relay_integrity(size: u64) {
     assert_eq!(files, parts.len());
     eprintln!("relay resource evidence: payload_bytes={size} source_files={files} allocated_file_bytes={allocated}");
     let expected = hex::encode(expected.finalize());
-    service
+    let mut completed = service
         .complete_multipart_upload(relay_request_input(relay_complete_input(&id, parts)))
         .await
         .unwrap();
+    if let Some(final_result) = completed.output.future.take() {
+        final_result.await.unwrap();
+    }
     let state = remote.lock().await;
     assert_eq!(state.received, size);
     assert_eq!(hex::encode(state.digest.clone().finalize()), expected);
@@ -421,13 +431,13 @@ async fn generated_relay_integrity(size: u64) {
 
 #[tokio::test]
 async fn relay_generated_large_stream_integrity_and_native_sse() {
-    generated_relay_integrity(80 * 1024 * 1024 + 123).await;
+    generated_relay_integrity(80 * 1024 * 1024 + 123, crate::multipart::NativeMultipartProfile::LargeBackup).await;
 }
 
 #[tokio::test]
 #[ignore = "local resource contract: writes/reads 2 GiB; run explicitly"]
 async fn relay_generated_two_gib_stream_integrity_and_cleanup() {
-    generated_relay_integrity(crate::multipart::LARGE_OBJECT_BYTES).await;
+    generated_relay_integrity(crate::multipart::LARGE_OBJECT_BYTES, crate::multipart::NativeMultipartProfile::LargeBackup).await;
 }
 
 #[tokio::test]
@@ -464,14 +474,17 @@ async fn relay_hot_reload_refuses_old_admission_before_body_acceptance() {
         &s3s::S3ErrorCode::InvalidRequest
     );
     assert_eq!(
-        service
-            .complete_multipart_upload(relay_request_input(relay_complete_input(
-                &id,
-                vec![(1, etag)]
-            )))
-            .await
-            .unwrap_err()
-            .code(),
+        settle(
+            service
+                .complete_multipart_upload(relay_request_input(relay_complete_input(
+                    &id,
+                    vec![(1, etag)]
+                )))
+                .await
+        )
+        .await
+        .unwrap_err()
+        .code(),
         &s3s::S3ErrorCode::InvalidRequest
     );
     assert_eq!(service.state().multipart.in_flight_bytes(), 3);
@@ -518,7 +531,7 @@ async fn relay_reload_during_completion_uses_admitted_native_sse_target() {
         .engine
         .store(replacement.state().engine.load_full());
     pause.add_permits(1);
-    caller.await.unwrap().unwrap();
+    settle(caller.await.unwrap()).await.unwrap();
     let state = remote.lock().await;
     assert_eq!(state.native_sse, "AES256");
     assert_eq!(state.bodies.concat(), b"native-sse-bytes");
@@ -561,4 +574,72 @@ async fn relay_admission_cannot_bypass_compression_or_proxy_encryption() {
     assert_eq!(remote.lock().await.creates, 0);
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn relay_large_object_profile_preserves_integrity_and_cleanup() {
+    generated_relay_integrity(80 * 1024 * 1024 + 123, crate::multipart::NativeMultipartProfile::LargeObject).await;
+}
+
+#[tokio::test]
+#[ignore = "local resource contract: writes/reads over 2 GiB; run explicitly"]
+async fn relay_large_object_above_backup_cap_preserves_integrity_and_cleanup() {
+    generated_relay_integrity(3 * 1024 * 1024 * 1024 + 123, crate::multipart::NativeMultipartProfile::LargeObject).await;
+}
+
+#[tokio::test]
+async fn relay_completion_retry_waits_for_owner_then_replays_result() {
+    use futures::FutureExt;
+    use s3s::S3;
+    use std::sync::Arc;
+    let (backend, remote, server) = relay_fixture().await;
+    let pause = Arc::new(tokio::sync::Semaphore::new(0));
+    remote.lock().await.pause_create = Some(pause.clone());
+    let dir = crate::multipart::test_spool_dir();
+    let service = relay_adapter(backend, dir.path());
+    let id = relay_create(&service, "archive.gz").await;
+    let etag = relay_part(&service, &id, 1, Bytes::from_static(b"retried")).await;
+    let complete = || {
+        let service = service.clone();
+        let input = relay_complete_input(&id, vec![(1, etag.clone())]);
+        tokio::spawn(async move {
+            service
+                .complete_multipart_upload(relay_request_input(input))
+                .await
+        })
+    };
+    let first = complete();
+    wait_relay_condition(async || remote.lock().await.creates == 1).await;
+    // A client that timed out retries the same upload: it gets heartbeats
+    // while waiting for the in-flight owner, not SlowDown.
+    let input = relay_complete_input(&id, vec![(1, etag.clone())]);
+    let mut retry = service
+        .complete_multipart_upload(relay_request_input(input))
+        .await
+        .unwrap();
+    let mut retry = retry.output.future.take().expect("backup completion streams");
+    assert!(
+        (&mut retry).now_or_never().is_none(),
+        "retry must wait for the in-flight owner"
+    );
+    pause.add_permits(1);
+    let first = settle(first.await.unwrap()).await.unwrap().e_tag;
+    assert_eq!(retry.await.unwrap().e_tag, first);
+    // A retry after completion returns the completed object, not NoSuchUpload.
+    assert_eq!(settle(complete().await.unwrap()).await.unwrap().e_tag, first);
+    assert_eq!(remote.lock().await.completes, 1);
+    server.abort();
+    let _ = server.await;
+}
+
+/// The final completion result, whether returned directly or streamed after
+/// heartbeats.
+async fn settle(
+    response: s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>>,
+) -> s3s::S3Result<s3s::dto::CompleteMultipartUploadOutput> {
+    let mut output = response?.output;
+    match output.future.take() {
+        Some(result) => result.await,
+        None => Ok(output),
+    }
 }

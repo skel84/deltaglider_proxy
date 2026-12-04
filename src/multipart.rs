@@ -76,6 +76,14 @@ const LARGE_UPLOADS: usize = 32;
 const LARGE_PARTS: usize = 4096;
 const LARGE_PARTS_PER_UPLOAD: usize = 256;
 
+/// Named, fixed envelopes. General engine and delta reconstruction limits do
+/// not change; only admitted native-S3 multipart uploads use these bounds.
+#[derive(Clone, Copy)]
+pub enum NativeMultipartProfile {
+    LargeBackup,
+    LargeObject,
+}
+
 #[cfg(test)]
 pub(crate) fn test_spool_dir() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
@@ -88,6 +96,7 @@ pub(crate) fn test_spool_dir() -> tempfile::TempDir {
 pub(crate) struct NativeRelayAdmission {
     pub engine: std::sync::Weak<crate::deltaglider::DynEngine>,
     pub target: (Box<dyn crate::storage::StorageBackend>, String),
+    pub object_limit: u64,
 }
 
 /// Drop is terminal only after begin-complete. The owned task never cancels a
@@ -202,6 +211,8 @@ struct MultipartUpload {
     // Retained failed atomic-write reservation (including a partial temporary).
     cleanup_bytes: u64,
     part_owner: Arc<tokio::sync::Mutex<()>>,
+    /// Held by the request completing this upload; holds its ETag on success.
+    completion_owner: Arc<tokio::sync::Mutex<Option<String>>>,
     admission: Option<Arc<NativeRelayAdmission>>,
     accepted_limit: u64,
 }
@@ -354,6 +365,7 @@ pub struct MultipartStore {
     pub(crate) ingress: MultipartIngress,
     relay_root: PathBuf,
     spool: Option<spool::Spool>,
+    native_profile: Option<NativeMultipartProfile>,
     #[cfg(test)]
     fail_cleanup: std::sync::atomic::AtomicBool,
     pub(crate) completions: Arc<tokio::sync::Semaphore>,
@@ -361,13 +373,26 @@ pub struct MultipartStore {
     uploads: RwLock<HashMap<String, MultipartUpload>>,
     max_object_size: u64,
     max_uploads: usize,
+    max_parts_per_upload: usize,
     /// Global in-flight bytes across all uploads. Kept consistent with
     /// the sum of retained part sizes plus cleanup/temporary bytes — updated under the
     /// same write lock that mutates the parts map. Checked before each
     /// UploadPart accepts bytes (C3 DoS fix).
     in_flight_bytes: std::sync::atomic::AtomicU64,
     max_total_multipart_bytes: u64,
+    object_size_refusals: prometheus::IntCounter,
     idle_ttl: Duration,
+    /// upload_id -> (bucket, key, ETag) of recent completions, so a client
+    /// retrying a Complete it never saw succeed gets S3's idempotent answer
+    /// after the upload itself is gone.
+    completed: moka::sync::Cache<String, (String, String, String)>,
+}
+
+fn completed_uploads() -> moka::sync::Cache<String, (String, String, String)> {
+    moka::sync::Cache::builder()
+        .max_capacity(4096)
+        .time_to_live(std::time::Duration::from_secs(3600))
+        .build()
 }
 
 impl MultipartStore {
@@ -380,6 +405,7 @@ impl MultipartStore {
             ingress: MultipartIngress::from_env(),
             relay_root: relay_root_dir().join(uuid::Uuid::new_v4().to_string()),
             spool: None,
+            native_profile: None,
             #[cfg(test)]
             fail_cleanup: std::sync::atomic::AtomicBool::new(false),
             completions: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -387,27 +413,76 @@ impl MultipartStore {
             uploads: RwLock::new(HashMap::new()),
             max_object_size,
             max_uploads,
+            max_parts_per_upload: LARGE_PARTS_PER_UPLOAD,
             in_flight_bytes: std::sync::atomic::AtomicU64::new(0),
             max_total_multipart_bytes,
+            object_size_refusals: prometheus::IntCounter::new(
+                "deltaglider_multipart_object_size_refusals_total",
+                "Multipart requests refused for exceeding the object size limit",
+            )
+            .expect("valid metric name"),
             idle_ttl: Duration::hours(idle_ttl_hours),
+            completed: completed_uploads(),
         }
     }
 
     /// Fixed, opt-in disk profile. Existing general PUT/delta engine caps stay
     /// unchanged. Startup fails closed on lock/reclamation/config errors.
-    pub fn with_large_spool(mut self, path: &Path) -> std::io::Result<Self> {
+    pub fn with_large_spool(self, path: &Path) -> std::io::Result<Self> {
+        self.with_native_spool(path, NativeMultipartProfile::LargeBackup)
+    }
+
+    pub fn with_native_spool(
+        mut self,
+        path: &Path,
+        profile: NativeMultipartProfile,
+    ) -> std::io::Result<Self> {
+        let (object, part, spool_bytes, parts) = match profile {
+            NativeMultipartProfile::LargeBackup => (
+                LARGE_OBJECT_BYTES,
+                LARGE_PART_BYTES,
+                LARGE_SPOOL_BYTES,
+                LARGE_PARTS_PER_UPLOAD,
+            ),
+            NativeMultipartProfile::LargeObject => (
+                8 * 1024 * 1024 * 1024,
+                64 * 1024 * 1024,
+                16 * 1024 * 1024 * 1024,
+                1024,
+            ),
+        };
         let spool = spool::Spool::open(path)?;
         self.relay_root = spool.root.clone();
         self.spool = Some(spool);
-        self.max_object_size = LARGE_OBJECT_BYTES;
-        self.max_total_multipart_bytes = LARGE_SPOOL_BYTES;
+        self.native_profile = Some(profile);
+        self.max_object_size = object;
+        self.max_total_multipart_bytes = spool_bytes;
         self.max_uploads = LARGE_UPLOADS;
-        self.ingress = MultipartIngress::new(Some(LARGE_PART_BYTES), Some(2));
+        self.max_parts_per_upload = parts;
+        self.ingress = MultipartIngress::new(Some(part), Some(2));
         Ok(self)
+    }
+
+    pub(crate) fn native_object_limit(&self) -> u64 {
+        self.max_object_size
     }
 
     pub fn large_profile(&self) -> bool {
         self.spool.is_some()
+    }
+
+    /// Native profiles stream whitespace while a completion runs, so a backend
+    /// write longer than an intermediary's idle timeout (Envoy: 300 s) keeps
+    /// its connection instead of being cut and retried.
+    pub(crate) fn completion_heartbeats(&self) -> bool {
+        self.native_profile.is_some()
+    }
+
+    pub(crate) fn client_capacity_backoff(&self) -> bool {
+        matches!(
+            self.native_profile,
+            Some(NativeMultipartProfile::LargeObject)
+        )
     }
 
     pub(crate) fn pin_admission(
@@ -419,7 +494,7 @@ impl MultipartStore {
         let mut uploads = self.uploads.write();
         if let Some(upload) = uploads.get_mut(id) {
             upload.accepted_limit = if admission.is_some() {
-                LARGE_OBJECT_BYTES
+                self.max_object_size
             } else {
                 small_limit
                     .min(self.max_object_size)
@@ -450,6 +525,33 @@ impl MultipartStore {
             .try_lock_owned()
             .map(Some)
             .map_err(|_| S3Error::SlowDown("Another part is being admitted for this upload".into()))
+    }
+
+    /// Held by the request that completes this upload, for the whole backend
+    /// write. A client retrying Complete waits here instead of being refused.
+    pub(crate) fn completion_owner(
+        &self,
+        id: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Option<Arc<tokio::sync::Mutex<Option<String>>>> {
+        self.uploads
+            .read()
+            .get(id)
+            .filter(|u| u.bucket == bucket && u.key == key)
+            .map(|u| u.completion_owner.clone())
+    }
+
+    pub(crate) fn record_completed(&self, id: &str, bucket: &str, key: &str, etag: &str) {
+        self.completed
+            .insert(id.into(), (bucket.into(), key.into(), etag.into()));
+    }
+
+    pub(crate) fn completed_etag(&self, id: &str, bucket: &str, key: &str) -> Option<String> {
+        self.completed
+            .get(id)
+            .filter(|(b, k, _)| b == bucket && k == key)
+            .map(|(_, _, etag)| etag)
     }
 
     pub(crate) fn admission(&self, id: &str) -> Option<Arc<NativeRelayAdmission>> {
@@ -492,6 +594,7 @@ impl MultipartStore {
             ingress: MultipartIngress::new(None, None),
             relay_root: relay_root_dir().join(uuid::Uuid::new_v4().to_string()),
             spool: None,
+            native_profile: None,
             #[cfg(test)]
             fail_cleanup: std::sync::atomic::AtomicBool::new(false),
             completions: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -499,9 +602,16 @@ impl MultipartStore {
             uploads: RwLock::new(HashMap::new()),
             max_object_size,
             max_uploads: 1000,
+            max_parts_per_upload: LARGE_PARTS_PER_UPLOAD,
             in_flight_bytes: std::sync::atomic::AtomicU64::new(0),
             max_total_multipart_bytes,
+            object_size_refusals: prometheus::IntCounter::new(
+                "deltaglider_multipart_object_size_refusals_total",
+                "Multipart requests refused for exceeding the object size limit",
+            )
+            .expect("valid metric name"),
             idle_ttl,
+            completed: completed_uploads(),
         }
     }
 
@@ -510,6 +620,23 @@ impl MultipartStore {
     pub(crate) fn in_flight_bytes(&self) -> u64 {
         self.in_flight_bytes
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Largest retained upload, including an upload being completed. The store
+    /// bounds the number of uploads and parts; no bucket or object labels leak.
+    pub(crate) fn largest_upload_bytes(&self) -> u64 {
+        self.uploads
+            .read()
+            .values()
+            .map(|upload| upload.parts.values().map(|part| part.size).sum())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Share the registered process counter with the store that enforces limits.
+    pub fn with_refusal_counter(mut self, counter: prometheus::IntCounter) -> Self {
+        self.object_size_refusals = counter;
+        self
     }
 
     /// Create a new multipart upload, returns the upload ID.
@@ -573,6 +700,7 @@ impl MultipartStore {
         let upload = MultipartUpload {
             cleanup_bytes: 0,
             part_owner: Arc::new(tokio::sync::Mutex::new(())),
+            completion_owner: Arc::new(tokio::sync::Mutex::new(None)),
             admission: None,
             accepted_limit: self.max_object_size,
             upload_id: upload_id.clone(),
@@ -677,6 +805,7 @@ impl MultipartStore {
             .saturating_add(size);
 
         if cumulative_after > upload.accepted_limit {
+            self.object_size_refusals.inc();
             return Err(S3Error::EntityTooLarge {
                 size: cumulative_after,
                 max: upload.accepted_limit,
@@ -684,10 +813,10 @@ impl MultipartStore {
             .into());
         }
         if self.large_profile()
-            && (size > LARGE_PART_BYTES
+            && (size > self.ingress.part_limit(self.max_object_size)
                 || (!upload.parts.contains_key(&part_number)
                     && (total_parts >= LARGE_PARTS
-                        || upload.parts.len() >= LARGE_PARTS_PER_UPLOAD)))
+                        || upload.parts.len() >= self.max_parts_per_upload)))
         {
             return Err(PartUploadFailure::unexecuted_capacity(
                 "Multipart part budget reached".into(),
@@ -1976,6 +2105,11 @@ mod tests {
             "got {:?}",
             err
         );
+        assert_eq!(store.object_size_refusals.get(), 1);
+        assert_eq!(store.largest_upload_bytes(), 900);
+        store.abort(&upload_id, "bucket", "key").unwrap();
+        assert_eq!(store.largest_upload_bytes(), 0);
+        assert_eq!(store.object_size_refusals.get(), 1);
     }
 
     #[test]
@@ -1996,6 +2130,7 @@ mod tests {
             .unwrap();
         // Counter should reflect the overwrite.
         assert_eq!(store.in_flight_bytes(), 600);
+        assert_eq!(store.largest_upload_bytes(), 600);
     }
 
     #[test]
@@ -2013,6 +2148,8 @@ mod tests {
         store
             .upload_part(&id_b, "b", "b", 1, Bytes::from(vec![0u8; 1024]))
             .unwrap();
+        assert_eq!(store.largest_upload_bytes(), 1024);
+        assert_eq!(store.object_size_refusals.get(), 0);
         // Next byte anywhere → SlowDown.
         let err = store
             .upload_part_classified(&id_a, "b", "a", 2, Bytes::from(vec![0u8; 1]))

@@ -299,6 +299,12 @@ pub const ENV_VAR_REGISTRY: &[EnvVarEntry] = &[
         category: "Server",
     },
     EnvVarEntry {
+        name: "DGP_MPU_UPLOAD_PROFILE",
+        description: "Startup-only fixed native multipart envelope: NativeS3LargeBackup (default) or NativeS3LargeObject; requires DGP_MPU_LARGE_SPOOL_DIR",
+        example: "NativeS3LargeObject",
+        category: "Server",
+    },
+    EnvVarEntry {
         name: "DGP_MPU_MAX_PART_BYTES",
         description: "Optional UploadPart body ceiling in bytes (never raises object cap); disables UploadPartCopy",
         example: "16777216",
@@ -897,11 +903,7 @@ impl BackendEncryptionConfig {
                 clear_unless_ref(key);
                 clear_unless_ref(legacy_key);
             }
-            Self::SseKms {
-                legacy_key,
-                kms_key_id: _,
-                ..
-            } => {
+            Self::SseKms { legacy_key, .. } => {
                 // kms_key_id is an ARN — NOT secret. Operators need to
                 // see it to know WHICH KMS key.
                 clear_unless_ref(legacy_key);
