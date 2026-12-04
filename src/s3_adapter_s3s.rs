@@ -686,6 +686,17 @@ impl s3s::S3 for DeltaGliderS3Service {
         &self,
         req: s3s::S3Request<s3s::dto::DeleteObjectsInput>,
     ) -> s3s::S3Result<s3s::S3Response<s3s::dto::DeleteObjectsOutput>> {
+        // The middleware only admitted the batch; each key in the body is
+        // checked here, so a prefix-scoped grant cannot delete outside its
+        // prefix and a Deny carve-out still holds.
+        let auth_user = req.extensions.get::<AuthenticatedUser>().cloned();
+        // Missing only if the middleware did not admit this as a batch
+        // delete; an empty context would skip conditioned Deny statements,
+        // so deny every key instead.
+        let policy_context = req
+            .extensions
+            .get::<crate::iam::BatchDeleteContext>()
+            .map(|c| c.0.clone());
         let input = req.input;
         validate_delete_objects_count(input.delete.objects.len())?;
         let quiet = input.delete.quiet.unwrap_or(false);
@@ -697,6 +708,29 @@ impl s3s::S3 for DeltaGliderS3Service {
         let mut delete_events: Vec<crate::event_outbox::NewEvent> = Vec::new();
         for obj in input.delete.objects {
             let key = obj.key.trim_start_matches('/').to_string();
+            if let Some(user) = auth_user.as_ref() {
+                let allowed = policy_context.as_ref().is_some_and(|ctx| {
+                    user.can_with_context(S3Action::Delete, &input.bucket, &key, ctx)
+                });
+                if !allowed {
+                    crate::audit::audit_log(
+                        "access_denied",
+                        &user.name,
+                        "DeleteObjects",
+                        &axum::http::HeaderMap::new(),
+                        &input.bucket,
+                        &key,
+                    );
+                    let s3_err = crate::api::S3Error::AccessDenied;
+                    errors.push(s3s::dto::Error {
+                        key: Some(obj.key),
+                        version_id: obj.version_id,
+                        code: Some(s3_err.code().to_string()),
+                        message: Some(s3_err.to_string()),
+                    });
+                    continue;
+                }
+            }
             match self.state.engine.load().delete(&input.bucket, &key).await {
                 Ok(_) => {
                     if crate::replication::event_consumer::is_user_object_key(&key) {
@@ -962,6 +996,7 @@ impl s3s::S3 for DeltaGliderS3Service {
                     Arc::new(crate::multipart::NativeRelayAdmission {
                         engine: Arc::downgrade(&engine),
                         target,
+                        object_limit: self.state.multipart.native_object_limit(),
                     })
                 })
         } else {
@@ -990,7 +1025,7 @@ impl s3s::S3 for DeltaGliderS3Service {
                         admission.release();
                     }
                 }
-                engine_error_to_s3s(error)
+                multipart_capacity_error(&self.state.multipart, engine_error_to_s3s(error))
             })?;
         self.state.multipart.pin_admission(
             &upload_id,
@@ -1029,7 +1064,7 @@ impl s3s::S3 for DeltaGliderS3Service {
                         admission.release();
                     }
                 }
-                engine_error_to_s3s(error)
+                multipart_capacity_error(&self.state.multipart, engine_error_to_s3s(error))
             })?;
         let admission = self.state.multipart.admission(&input.upload_id);
         if let Some(admission) = &admission {
@@ -1061,7 +1096,7 @@ impl s3s::S3 for DeltaGliderS3Service {
             &headers,
         )
         .await
-        .inspect_err(|error| {
+        .map_err(|error| {
             // collect_part_body produces SlowDown only at ingress.acquire(),
             // before polling the request body or modifying an upload.
             if error.code() == &s3s::S3ErrorCode::SlowDown {
@@ -1072,6 +1107,7 @@ impl s3s::S3 for DeltaGliderS3Service {
                     admission.release();
                 }
             }
+            multipart_capacity_error(&self.state.multipart, error)
         })?;
         validate_content_md5_s3s(input.content_md5.as_deref(), &admitted.data)?;
         let etag = self
@@ -1093,7 +1129,12 @@ impl s3s::S3 for DeltaGliderS3Service {
                         admission.release();
                     }
                 }
-                engine_error_to_s3s(failure.error)
+                let error = engine_error_to_s3s(failure.error);
+                if failure.unexecuted_capacity {
+                    multipart_capacity_error(&self.state.multipart, error)
+                } else {
+                    error
+                }
             })?;
         Ok(s3s::S3Response::new(s3s::dto::UploadPartOutput {
             e_tag: Some(parse_s3s_etag(&etag)?),
@@ -1160,6 +1201,27 @@ impl s3s::S3 for DeltaGliderS3Service {
         &self,
         req: s3s::S3Request<s3s::dto::CompleteMultipartUploadInput>,
     ) -> s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>> {
+        let input = &req.input;
+        let owner =
+            match self
+                .state
+                .multipart
+                .completion_owner(&input.upload_id, &input.bucket, &input.key)
+            {
+                Some(owner) => match owner.clone().try_lock_owned() {
+                    Ok(owner) => Some(owner),
+                    // A client whose Complete timed out retries while it still runs.
+                    Err(_) => return self.await_completion_owner(req, owner).await,
+                },
+                None => None,
+            };
+        if let Some(etag) = owner.as_deref().cloned().flatten().or_else(|| {
+            self.state
+                .multipart
+                .completed_etag(&input.upload_id, &input.bucket, &input.key)
+        }) {
+            return complete_output(input.bucket.clone(), input.key.clone(), &etag);
+        }
         let permit = if self.state.multipart.large_profile() {
             Some(
                 self.state
@@ -1179,7 +1241,10 @@ impl s3s::S3 for DeltaGliderS3Service {
                         {
                             admission.release();
                         }
-                        s3s::s3_error!(SlowDown, "Multipart completion capacity reached")
+                        multipart_capacity_error(
+                            &self.state.multipart,
+                            s3s::s3_error!(SlowDown, "Multipart completion capacity reached"),
+                        )
                     })?,
             )
         } else {
@@ -1189,12 +1254,24 @@ impl s3s::S3 for DeltaGliderS3Service {
         // Dropping the HTTP handler detaches this sole owner, not the backend.
         // It retains the permit, spool, reservations and SDK create/abort future
         // through quiescence. A disconnect does NOT mean an S3 abort succeeded.
-        tokio::spawn(async move {
+        let worker = tokio::spawn(async move {
+            let mut owner = owner;
+            // Declared last, dropped first: a queued retry that finds the owner
+            // failed must also find the capacity free.
             let _permit = permit;
-            service.complete_multipart_owned(req).await
-        })
-        .await
-        .map_err(|_| s3s::s3_error!(InternalError, "Multipart completion worker failed"))?
+            service
+                .complete_multipart_owned(req, owner.as_deref_mut())
+                .await
+        });
+        if self.state.multipart.completion_heartbeats() {
+            // s3s emits S3's whitespace heartbeats while the owned worker runs.
+            // Dropping the response future detaches its JoinHandle; it does not
+            // cancel a backend write or release its completion/spool ownership.
+            return Ok(streaming_completion_response(worker));
+        }
+        worker
+            .await
+            .map_err(|_| s3s::s3_error!(InternalError, "Multipart completion worker failed"))?
     }
 
     async fn list_multipart_uploads(
@@ -1756,6 +1833,87 @@ async fn evaluate_put_etag_conditionals_s3s(
     Ok(())
 }
 
+#[derive(Clone)]
+struct StreamingCompletion;
+
+fn complete_output(
+    bucket: String,
+    key: String,
+    etag: &str,
+) -> s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>> {
+    Ok(s3s::S3Response::new(
+        s3s::dto::CompleteMultipartUploadOutput {
+            location: Some(format!("/{bucket}/{key}")),
+            bucket: Some(bucket),
+            key: Some(key),
+            e_tag: Some(parse_s3s_etag(etag)?),
+            ..Default::default()
+        },
+    ))
+}
+
+/// Keep the library's heartbeat stream and final XML error parseable.
+pub fn completion_http_response(response: axum::response::Response) -> axum::response::Response {
+    if response.extensions().get::<StreamingCompletion>().is_none() {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    parts.extensions.remove::<StreamingCompletion>();
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    let mut declaration_seen = false;
+    let stream = body.into_data_stream().map(move |chunk| {
+        chunk.map(|bytes| {
+            // s3s 0.14.1 emits an initial declaration, then another declaration
+            // in a late error's single XML frame. Strict SDK parsers reject it.
+            if bytes.starts_with(b"<?xml") {
+                if let Some(end) = bytes.windows(2).position(|pair| pair == b"?>") {
+                    if declaration_seen {
+                        return bytes.slice(end + 2..);
+                    }
+                    declaration_seen = true;
+                }
+            }
+            bytes
+        })
+    });
+    axum::http::Response::from_parts(parts, axum::body::Body::from_stream(stream))
+}
+
+fn streaming_completion_response(
+    worker: impl std::future::Future<
+            Output = Result<
+                s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>>,
+                tokio::task::JoinError,
+            >,
+        > + Send
+        + 'static,
+) -> s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput> {
+    let mut response = s3s::S3Response::new(s3s::dto::CompleteMultipartUploadOutput {
+        future: Some(Box::pin(async move {
+            worker
+                .await
+                .map_err(|_| s3s::s3_error!(InternalError, "Multipart completion worker failed"))?
+                .map(|response| response.output)
+        })),
+        ..Default::default()
+    });
+    response.extensions.insert(StreamingCompletion);
+    response
+}
+
+// Only proven pre-execution capacity refusals use this mapping. Keep the S3
+// SlowDown code for SDK backoff, but avoid an intermediary's automatic 5xx
+// replay of large bodies. Ambiguous/storage failures retain their usual status.
+fn multipart_capacity_error(
+    store: &crate::multipart::MultipartStore,
+    mut error: s3s::S3Error,
+) -> s3s::S3Error {
+    if store.client_capacity_backoff() && error.code() == &s3s::S3ErrorCode::SlowDown {
+        error.set_status_code(axum::http::StatusCode::TOO_MANY_REQUESTS);
+    }
+    error
+}
+
 fn engine_error_to_s3s(err: impl Into<crate::api::S3Error>) -> s3s::S3Error {
     match err.into() {
         crate::api::S3Error::NoSuchKey(_) => s3s::s3_error!(NoSuchKey),
@@ -2024,9 +2182,44 @@ fn parse_s3s_etag(etag: &str) -> s3s::S3Result<s3s::dto::ETag> {
 }
 
 impl DeltaGliderS3Service {
+    /// Wait for the request that owns this upload's completion, then answer from
+    /// its result as S3 does. Profiles with heartbeats stream while waiting.
+    async fn await_completion_owner(
+        &self,
+        req: s3s::S3Request<s3s::dto::CompleteMultipartUploadInput>,
+        owner: Arc<tokio::sync::Mutex<Option<String>>>,
+    ) -> s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>> {
+        let multipart = self.state.multipart.clone();
+        let wait = async move {
+            let etag = owner.lock().await.clone();
+            match etag {
+                Some(etag) => complete_output(req.input.bucket, req.input.key, &etag),
+                None => {
+                    // The owner did not complete and this request ran nothing.
+                    if let Some(admission) = req
+                        .extensions
+                        .get::<crate::api::auth::UnexecutedReplayAdmission>()
+                    {
+                        admission.release();
+                    }
+                    Err(multipart_capacity_error(
+                        &multipart,
+                        s3s::s3_error!(SlowDown, "Multipart completion did not finish; retry"),
+                    ))
+                }
+            }
+        };
+        if self.state.multipart.completion_heartbeats() {
+            // Not spawned: a disconnected waiter stops waiting; it owns nothing.
+            return Ok(streaming_completion_response(async move { Ok(wait.await) }));
+        }
+        wait.await
+    }
+
     async fn complete_multipart_owned(
         &self,
         req: s3s::S3Request<s3s::dto::CompleteMultipartUploadInput>,
+        completed: Option<&mut Option<String>>,
     ) -> s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>> {
         let input = req.input;
         ensure_bucket_exists_s3s(&self.state, &input.bucket).await?;
@@ -2111,7 +2304,7 @@ impl DeltaGliderS3Service {
                             completed.content_type,
                             completed.user_metadata,
                             etag.clone(),
-                            admission.as_ref().map(|a| &a.target),
+                            admission.as_deref(),
                         )
                         .await
                 }
@@ -2161,6 +2354,15 @@ impl DeltaGliderS3Service {
                 }
             }
         };
+        if let Some(completed) = completed {
+            *completed = Some(multipart_etag.clone());
+        }
+        self.state.multipart.record_completed(
+            &input.upload_id,
+            &input.bucket,
+            &input.key,
+            &multipart_etag,
+        );
         self.state.multipart.finish_upload(&input.upload_id);
         // A completed multipart upload created the final object — emit
         // ObjectCreated before `input.bucket`/`input.key` are moved into the
@@ -2175,14 +2377,7 @@ impl DeltaGliderS3Service {
             }),
         )
         .await;
-        let location = format!("/{}/{}", input.bucket, input.key);
-        let mut resp = s3s::S3Response::new(s3s::dto::CompleteMultipartUploadOutput {
-            bucket: Some(input.bucket),
-            key: Some(input.key),
-            e_tag: Some(parse_s3s_etag(&multipart_etag)?),
-            location: Some(location),
-            ..Default::default()
-        });
+        let mut resp = complete_output(input.bucket, input.key, &multipart_etag)?;
         // Parity with the legacy axum multipart handler: emit
         // `x-amz-storage-type` (and `x-deltaglider-stored-size`) on
         // CompleteMultipartUpload responses so tests / operators can
@@ -2205,6 +2400,164 @@ mod tests {
     #[test]
     fn adapter_type_implements_s3_trait() {
         assert_s3_service::<DeltaGliderS3Service>();
+    }
+
+    struct DeferredCompletion(
+        std::sync::Mutex<
+            Option<
+                tokio::task::JoinHandle<
+                    s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>>,
+                >,
+            >,
+        >,
+    );
+
+    #[async_trait::async_trait]
+    impl s3s::S3 for DeferredCompletion {
+        async fn complete_multipart_upload(
+            &self,
+            _req: s3s::S3Request<s3s::dto::CompleteMultipartUploadInput>,
+        ) -> s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>> {
+            Ok(streaming_completion_response(
+                self.0.lock().unwrap().take().unwrap(),
+            ))
+        }
+    }
+
+    async fn deferred_completion_http(
+        worker: tokio::task::JoinHandle<
+            s3s::S3Result<s3s::S3Response<s3s::dto::CompleteMultipartUploadOutput>>,
+        >,
+    ) -> axum::response::Response {
+        let service = s3s::service::S3ServiceBuilder::new(DeferredCompletion(
+            std::sync::Mutex::new(Some(worker)),
+        ))
+        .build();
+        let response = service.call(axum::http::Request::builder()
+            .method("POST")
+            .uri("/backups/archive.gz?uploadId=test-upload")
+            .body(s3s::Body::from("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"abc\"</ETag></Part></CompleteMultipartUpload>".to_owned()))
+            .unwrap()).await.unwrap();
+        completion_http_response(response.map(axum::body::Body::new))
+    }
+
+    #[tokio::test]
+    async fn completion_heartbeat_preserves_late_error_xml() {
+        use futures::TryStreamExt;
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            wait.await.unwrap();
+            Err(s3s::s3_error!(NoSuchUpload))
+        });
+        let response = deferred_completion_http(worker).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert!(first.starts_with(b"<?xml"));
+        let heartbeat = tokio::time::timeout(std::time::Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(heartbeat.iter().all(u8::is_ascii_whitespace));
+        release.send(()).unwrap();
+        let rest: Vec<bytes::Bytes> = body.try_collect().await.unwrap();
+        let xml = String::from_utf8([vec![first, heartbeat], rest].concat().concat()).unwrap();
+        assert!(
+            xml.contains("<Code>NoSuchUpload</Code>"),
+            "late error must reach the SDK"
+        );
+        assert_eq!(
+            xml.matches("<?xml").count(),
+            1,
+            "embedded error must remain parseable XML"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_stream_preserves_final_result() {
+        let worker = tokio::spawn(async {
+            Ok(s3s::S3Response::new(
+                s3s::dto::CompleteMultipartUploadOutput {
+                    e_tag: Some(parse_s3s_etag("\"committed-etag\"").unwrap()),
+                    bucket: Some("backups".into()),
+                    key: Some("archive.gz".into()),
+                    ..Default::default()
+                },
+            ))
+        });
+        let response = deferred_completion_http(worker).await;
+        let xml = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&xml).unwrap();
+        assert!(text.contains("<CompleteMultipartUploadResult"));
+        assert!(
+            text.contains("committed-etag"),
+            "the final result must replace the placeholder"
+        );
+        assert!(!text.contains("<Error>"));
+        assert_eq!(text.matches("<?xml").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn completion_response_disconnect_preserves_owner_until_settlement() {
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.clone().acquire_owned().await.unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let (settled, settlement) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let _permit = permit;
+            wait.await.unwrap();
+            settled.send(()).unwrap();
+            Ok(s3s::S3Response::new(
+                s3s::dto::CompleteMultipartUploadOutput::default(),
+            ))
+        });
+        let response = deferred_completion_http(worker).await;
+        drop(response);
+        assert_eq!(
+            permits.available_permits(),
+            0,
+            "disconnect must not cancel or release owned work"
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), settlement)
+            .await
+            .unwrap()
+            .unwrap();
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), permits.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn multipart_capacity_status_preserves_error_codes_and_legacy_profiles() {
+        use crate::multipart::{MultipartStore, NativeMultipartProfile};
+        for (profile, expected) in [
+            (
+                NativeMultipartProfile::LargeBackup,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                NativeMultipartProfile::LargeObject,
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let dir = crate::multipart::test_spool_dir();
+            let store = MultipartStore::new(1024)
+                .with_native_spool(dir.path(), profile)
+                .unwrap();
+            let error = multipart_capacity_error(&store, s3s::s3_error!(SlowDown));
+            assert_eq!(error.code(), &s3s::S3ErrorCode::SlowDown);
+            assert_eq!(error.status_code(), Some(expected));
+            let error = multipart_capacity_error(&store, s3s::s3_error!(InternalError));
+            assert_eq!(
+                error.status_code(),
+                Some(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+            );
+        }
     }
 
     #[test]
