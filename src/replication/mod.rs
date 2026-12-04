@@ -18,6 +18,7 @@
 //! executes due rules via the same worker used by "Run now".
 
 pub mod event_consumer;
+pub mod health;
 pub mod parity;
 pub mod planner;
 pub mod remediation;

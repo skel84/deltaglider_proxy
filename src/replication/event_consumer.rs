@@ -278,6 +278,7 @@ pub fn spawn_event_consumer(
 
             if !replication.enabled {
                 debug!("Event consumer skipped: replication disabled");
+                super::health::clear();
                 continue;
             }
             // Seed the cursor at the current MAX(id) on first ENABLED boot so a
@@ -310,15 +311,19 @@ pub fn spawn_event_consumer(
                 dbg.replication_try_acquire_lease(CONSUMER_LEASE_KEY, &instance_id, now, lease_ttl)
                     .unwrap_or(false)
             };
-            if !acquired {
+            if acquired {
+                drain_once(&db, &state, &replication, &instance_id, now).await;
+                let dbg = db.lock().await;
+                let _ = dbg.replication_release_lease(CONSUMER_LEASE_KEY, &instance_id);
+            } else {
                 debug!("Event consumer tick skipped: another instance holds the lease");
-                continue;
             }
-
-            drain_once(&db, &state, &replication, &instance_id, now).await;
-
-            let dbg = db.lock().await;
-            let _ = dbg.replication_release_lease(CONSUMER_LEASE_KEY, &instance_id);
+            // After the drain: what is left is the lag.
+            super::health::refresh(
+                &*db.lock().await,
+                &replication.rules,
+                current_unix_seconds(),
+            );
         }
     })
 }
@@ -446,6 +451,13 @@ async fn drain_once(
                 let _ = dbg.replication_release_lease(&rule.name, instance_id);
             }
 
+            let ok = outcome.is_ok();
+            super::health::count(
+                &rule.name,
+                "event",
+                u64::from(ok && action == KeyAction::Copy),
+                u64::from(!ok),
+            );
             if let Err(err) = outcome {
                 warn!(
                     "event consumer: rule '{}' {:?} {}/{} failed: {}",

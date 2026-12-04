@@ -325,6 +325,38 @@ impl ConfigDb {
         )
     }
 
+    /// For the health gauges: `(finished_at, errors)` of the rule's newest
+    /// settled run, if any.
+    pub fn replication_last_settled_run(
+        &self,
+        rule_name: &str,
+    ) -> Result<Option<(i64, i64)>, ConfigDbError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT finished_at, errors FROM replication_run_history
+                 WHERE rule_name = ? AND finished_at IS NOT NULL
+                 ORDER BY finished_at DESC, id DESC LIMIT 1",
+                [rule_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// For the health gauges: when a run of the rule last settled clean
+    /// (`succeeded`, no object error).
+    pub fn replication_last_clean_run_at(
+        &self,
+        rule_name: &str,
+    ) -> Result<Option<i64>, ConfigDbError> {
+        Ok(self.conn.query_row(
+            "SELECT MAX(finished_at) FROM replication_run_history
+             WHERE rule_name = ? AND status = 'succeeded' AND errors = 0",
+            [rule_name],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Begin a new run. Returns the newly-assigned history row id.
     pub fn replication_begin_run(
         &self,
@@ -1078,6 +1110,27 @@ mod tests {
 
     fn db() -> ConfigDb {
         ConfigDb::in_memory("testpass").expect("open in-memory db")
+    }
+
+    /// The rule lease lives in each node's own config DB, which config sync
+    /// never carries (it merges IAM only): two nodes both win the same rule,
+    /// so every node runs the rule's reconcile and its event drain.
+    #[test]
+    fn leases_of_two_nodes_do_not_exclude_each_other() {
+        let (node_a, node_b) = (db(), db());
+        for node in [&node_a, &node_b] {
+            node.replication_ensure_state("rule1", 100).unwrap();
+        }
+        assert!(node_a
+            .replication_try_acquire_lease("rule1", "A", 100, 60)
+            .unwrap());
+        assert!(node_b
+            .replication_try_acquire_lease("rule1", "B", 100, 60)
+            .unwrap());
+        // Within one node the lease does exclude.
+        assert!(!node_a
+            .replication_try_acquire_lease("rule1", "A2", 120, 60)
+            .unwrap());
     }
 
     #[test]

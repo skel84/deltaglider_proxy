@@ -78,7 +78,12 @@ The guardrail is provenance: delete replication only targets objects that carry 
     - `replication_state`: one row per rule. Scheduling state + pause flag + lifetime counters + continuation token + leader lease columns. `INSERT OR IGNORE` on config load preserves operator-set pause + lifetime counters across reloads.
     - `replication_run_history`: append-only per-run records. CASCADE DELETE on rule removal.
     - `replication_failures`: per-object error ring, bounded by `max_failures_retained`.
+- **Per instance**: config sync carries only IAM, so this state, the leader lease included, is local to each instance. Every instance runs each rule's reconcile and drains its own event outbox.
 - **Boot reconciliation**: any `status='running'` rows left from a previous process are flipped to `failed` on startup with a diagnostic failure entry. Prevents zombie run rows.
+
+## Health metrics
+
+Each rule exports its lag (pending events and the age of the oldest), the time of its last clean reconcile, its last parity verdict, and copy and failure counters by trigger. The outbox, the replication cursor, the run history and the parity results live in each instance's config DB, which config sync does not carry, so the metrics are per instance. See [Metrics](metrics.md#replication-health).
 
 ## Static validation (`Config::check`)
 

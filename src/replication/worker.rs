@@ -434,6 +434,13 @@ pub async fn run_rule(
     // run starts from the beginning of the prefix.
     let clear_cursor_on_clean = !hit_fatal_error;
 
+    // Before the `?`s: the objects were copied even when the run row fails to save.
+    super::health::count(
+        &rule.name,
+        "reconcile",
+        totals.objects_copied.max(0) as u64,
+        totals.errors.max(0) as u64,
+    );
     {
         let db = db.lock().await;
         if clear_cursor_on_clean {

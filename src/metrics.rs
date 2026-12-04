@@ -145,6 +145,9 @@ impl Metrics {
             let pc = prometheus::process_collector::ProcessCollector::for_self();
             let _ = registry.register(Box::new(pc));
         }
+        // Per-rule replication health (statics: the event consumer and the
+        // worker have no Metrics handle at the call sites).
+        crate::replication::health::register(&registry).expect("duplicate metric name");
 
         // -- HTTP Requests --
         let http_requests_total = register!(

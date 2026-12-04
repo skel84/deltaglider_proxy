@@ -140,6 +140,34 @@ upload IDs, bucket names, or credentials become metric labels.
 
 Auth metrics stay at zero when SigV4 is disabled.
 
+## Replication health
+
+Per-rule health, labelled only by `rule`. The event consumer refreshes the gauges after each tick (every `replication.tick_interval`). The values are node-local: config sync carries only IAM, so each instance has its own event outbox and replication cursor, and a reconcile run or a parity audit is recorded only on the instance that ran it. Aggregate the gauges across instances with `max by (rule)` and the counters with `sum by (rule, trigger)`. A removed rule drops out of every series.
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `deltaglider_replication_pending_events` | Gauge | `rule` | Events of the rule's source past the instance's replication cursor: user objects under the source prefix, inside the globs. The cursor stops at the oldest event that is not settled for any rule, so events after a failing key count until it settles, and deletes count even when the rule does not replicate deletes. Capped at 10,000 |
+| `deltaglider_replication_oldest_pending_event_age_seconds` | Gauge | `rule` | Age of the oldest event past the cursor; 0 when nothing is pending. It grows while a held key fails, and while the instance runs the rule's reconcile (the consumer holds the rule's events until the run ends) |
+| `deltaglider_replication_last_run_timestamp_seconds` | Gauge | `rule` | When the rule's last reconcile run finished, with any status |
+| `deltaglider_replication_last_run_errors` | Gauge | `rule` | Object errors of that run |
+| `deltaglider_replication_last_success_timestamp_seconds` | Gauge | `rule` | When a reconcile run of the rule last finished `succeeded` with no object error |
+| `deltaglider_replication_parity_timestamp_seconds` | Gauge | `rule` | When the rule's last parity audit scanned |
+| `deltaglider_replication_parity_missing_objects` | Gauge | `rule` | Source objects missing on the destination in that audit |
+| `deltaglider_replication_parity_mismatched_objects` | Gauge | `rule` | Objects whose checksum differs between source and destination in that audit |
+| `deltaglider_replication_objects_copied_total` | Counter | `rule`, `trigger` | Objects the rule copied; `trigger` is `event` or `reconcile` |
+| `deltaglider_replication_failures_total` | Counter | `rule`, `trigger` | Failures: for `event`, each failed copy or delete attempt of a key (a retried key counts again); for `reconcile`, the errors of a finished run, listing errors included |
+
+The last-run and parity gauges are absent until the rule has run or been audited on that instance.
+
+```promql
+# Lag of each rule, across instances
+max by (rule) (deltaglider_replication_oldest_pending_event_age_seconds)
+# Seconds since the last clean reconcile, across instances
+time() - max by (rule) (deltaglider_replication_last_success_timestamp_seconds)
+# Objects copied per second, by trigger, across instances
+sum by (rule, trigger) (rate(deltaglider_replication_objects_copied_total[5m]))
+```
+
 ## Label cardinality
 
 All label sets are bounded:
@@ -152,8 +180,10 @@ All label sets are bounded:
 | `decision` | 3 (delta, passthrough, reference) |
 | `result` | 2 (success, failure) |
 | `reason` | 3 (missing_header, invalid_presigned, invalid_signature) |
+| `rule` | one per configured replication rule |
+| `trigger` | 2 (event, reconcile) |
 
-No bucket names, no object keys in labels. No unbounded cardinality.
+No object keys in labels; replication rule names are operator-chosen config. No unbounded cardinality.
 
 ## What's NOT in `/_/metrics`
 
