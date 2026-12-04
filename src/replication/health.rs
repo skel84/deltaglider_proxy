@@ -206,8 +206,13 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
         }
         Ok(Some(Err(_))) | Err(_) => (None, i64::from(PENDING_SCAN_CAP)),
     };
+    let mut seen = std::collections::HashSet::new();
     for rule in rules {
         let name = rule.name.as_str();
+        // Duplicate names: the first entry wins, as in the workers.
+        if !seen.insert(name) {
+            continue;
+        }
         values.push((&RULE_ENABLED, name, i64::from(rule.enabled)));
         if let (true, Some(rows)) = (rule.enabled, &tail) {
             let (pending, oldest) = backlog(rule, rows);
@@ -401,7 +406,10 @@ mod tests {
         db.replication_finish_run(retry, NAME, "failed", 310, Default::default(), 0)
             .unwrap();
 
-        refresh(&db, std::slice::from_ref(&r), 400);
+        // A disabled duplicate after the rule does not override it.
+        let mut dup = r.clone();
+        dup.enabled = false;
+        refresh(&db, &[r.clone(), dup], 400);
         let get = |g: &IntGaugeVec| g.with_label_values(&[NAME]).get();
         assert_eq!(get(&RULE_ENABLED), 1);
         assert_eq!(get(&PENDING_EVENTS), 2);
