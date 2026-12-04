@@ -146,7 +146,7 @@ Per-rule health, labelled only by `rule`. A background task refreshes the gauges
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `deltaglider_replication_events_past_cursor` | Gauge | — | Events past the instance's one shared replication cursor, in any bucket, capped at 10,000. At 10,000 the per-rule backlog gauges below are lower bounds |
+| `deltaglider_replication_events_past_cursor` | Gauge | — | Events past the instance's one shared replication cursor, in any bucket, capped at 10,000. At 10,000 the per-rule backlog gauges below are lower bounds. It also reads 10,000 when the outbox cannot be read |
 | `deltaglider_replication_pending_events` | Gauge | `rule` | Cursor-relative backlog: of the first 10,000 events past the cursor, those the drain routes to the rule (user objects of the source bucket under the source prefix; include and exclude globs are applied later and do not reduce it). The cursor stops at the first event a rule failed on, so the gauge counts events every rule already handled until the failing key settles. Compaction folds a key's events into one action, and a failed action holds the key's last event, so the key's earlier events in the same drain can fall behind the cursor and out of the gauge |
 | `deltaglider_replication_oldest_pending_event_age_seconds` | Gauge | `rule` | Age of the earliest `occurred_at` among those events; 0 when there are none. It grows while a held key fails, and while the instance runs the rule's reconcile (the consumer holds the rule's events until the run ends) |
 | `deltaglider_replication_last_run_timestamp_seconds` | Gauge | `rule` | When the rule's last reconcile run finished, with any status |
@@ -156,7 +156,7 @@ Per-rule health, labelled only by `rule`. A background task refreshes the gauges
 | `deltaglider_replication_parity_missing_objects` | Gauge | `rule` | Source objects missing on the destination in that audit |
 | `deltaglider_replication_parity_mismatched_objects` | Gauge | `rule` | Objects whose checksum differs between source and destination in that audit |
 | `deltaglider_replication_parity_in_sync` | Gauge | `rule` | `1` when that audit found the copies in sync, else `0`. Strict: unverifiable objects and truncated scans count against it, so it can read `0` while the missing and mismatched counts are 0 |
-| `deltaglider_replication_objects_copied_total` | Counter | `rule`, `trigger` | Objects the rule copied (a skip is not a copy); `trigger` is `event` or `reconcile`. Reconcile copies count per page, so they stand when the run fails later |
+| `deltaglider_replication_objects_copied_total` | Counter | `rule`, `trigger` | Objects the rule copied (a skip is not a copy); `trigger` is `event` or `reconcile`. Each copy counts as soon as its transfer succeeds, also when its run fails later |
 | `deltaglider_replication_failures_total` | Counter | `rule`, `trigger` | Failures: for `event`, each failed copy or delete attempt of a key (a retried key counts again); for `reconcile`, the errors of a run that reached its end, listing errors included. A run cut short by a config DB error adds none |
 
 The last-run and parity gauges are absent until the rule has run or been audited on that instance.
@@ -164,7 +164,8 @@ The last-run and parity gauges are absent until the rule has run or been audited
 A parity audit runs on one instance and its gauges stay on that instance until its next audit, so an older verdict on another instance can disagree. Read the verdict of the instance with the newest `deltaglider_replication_parity_timestamp_seconds`, or alert when `min by (rule)` of `deltaglider_replication_parity_in_sync` is 0.
 
 ```promql
-# Lag of each rule, across instances
+# Lag of each rule, across instances: a lower bound while
+# max(deltaglider_replication_events_past_cursor) reads 10000
 max by (rule) (deltaglider_replication_oldest_pending_event_age_seconds)
 # Seconds since the last clean reconcile, across instances
 time() - max by (rule) (deltaglider_replication_last_success_timestamp_seconds)
@@ -184,7 +185,7 @@ All label sets are bounded:
 | `decision` | 3 (delta, passthrough, reference) |
 | `result` | 2 (success, failure) |
 | `reason` | 3 (missing_header, invalid_presigned, invalid_signature) |
-| `rule` | one per configured replication rule |
+| `rule` | one per configured replication rule on gauges; on counters, one per rule name seen since the process started |
 | `trigger` | 2 (event, reconcile) |
 
 No object keys in labels; replication rule names are operator-chosen config. No unbounded cardinality.

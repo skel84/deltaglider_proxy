@@ -181,15 +181,19 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
     // gauges empty while the reads run.
     let mut values: Vec<(&IntGaugeVec, &str, i64)> = Vec::new();
     // One bounded read past the cursor for every rule. No cursor yet: the
-    // consumer seeds it at the newest event, so nothing is pending.
-    let tail = db
+    // consumer seeds it at the newest event, so nothing is pending. A failed
+    // read reports a full window, so a saturation alert fails safe.
+    let (tail, past_cursor) = match db
         .listener_cursor_load_full(REPLICATION_LISTENER)
-        .ok()
-        .flatten()
-        .and_then(|c| {
-            db.event_outbox_keys_since(c.last_event_id, PENDING_SCAN_CAP)
-                .ok()
-        });
+        .map(|c| c.map(|c| db.event_outbox_keys_since(c.last_event_id, PENDING_SCAN_CAP)))
+    {
+        Ok(None) => (None, 0),
+        Ok(Some(Ok(rows))) => {
+            let n = rows.len() as i64;
+            (Some(rows), n)
+        }
+        Ok(Some(Err(_))) | Err(_) => (None, i64::from(PENDING_SCAN_CAP)),
+    };
     for rule in rules {
         let name = rule.name.as_str();
         if let (true, Some(rows)) = (rule.enabled, &tail) {
@@ -214,7 +218,7 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
             }
         }
     }
-    EVENTS_PAST_CURSOR.set(tail.as_ref().map_or(0, |rows| rows.len() as i64));
+    EVENTS_PAST_CURSOR.set(past_cursor);
     for (g, name, v) in &values {
         g.with_label_values(&[name]).set(*v);
     }
