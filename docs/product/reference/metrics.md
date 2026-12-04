@@ -146,12 +146,12 @@ Per-rule health, labelled only by `rule`. A background task refreshes the gauges
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
-| `deltaglider_replication_events_past_cursor` | Gauge | — | Events past the instance's one shared replication cursor, in any bucket, capped at 10,000. At 10,000 the per-rule backlog gauges below are lower bounds. It also reads 10,000 when the outbox cannot be read |
+| `deltaglider_replication_events_past_cursor` | Gauge | — | Events past the instance's one shared replication cursor, in any bucket, capped at 10,000. At 10,000 the per-rule backlog gauges below are lower bounds. It also reads 10,000 when the outbox cannot be read, and it is absent until the first sample and while replication is off |
 | `deltaglider_replication_pending_events` | Gauge | `rule` | Cursor-relative backlog: of the first 10,000 events past the cursor, those the drain routes to the rule (user objects of the source bucket under the source prefix; include and exclude globs are applied later and do not reduce it). The cursor stops at the first event a rule failed on, so the gauge counts events every rule already handled until the failing key settles. Compaction folds a key's events into one action, and a failed action holds the key's last event, so the key's earlier events in the same drain can fall behind the cursor and out of the gauge |
 | `deltaglider_replication_oldest_pending_event_age_seconds` | Gauge | `rule` | Age of the earliest `occurred_at` among those events; 0 when there are none. It grows while a held key fails, and while the instance runs the rule's reconcile (the consumer holds the rule's events until the run ends) |
-| `deltaglider_replication_last_run_timestamp_seconds` | Gauge | `rule` | When the rule's last reconcile run finished, with any status |
+| `deltaglider_replication_last_run_timestamp_seconds` | Gauge | `rule` | When the rule's last reconcile run finished, with any status, among its newest 1,000 runs |
 | `deltaglider_replication_last_run_errors` | Gauge | `rule` | Object errors of that run |
-| `deltaglider_replication_last_success_timestamp_seconds` | Gauge | `rule` | When a reconcile run of the rule last finished `succeeded` with no object error |
+| `deltaglider_replication_last_success_timestamp_seconds` | Gauge | `rule` | When a reconcile run of the rule last finished `succeeded` with no object error, among its newest 1,000 runs. Absent when none of those runs was clean |
 | `deltaglider_replication_parity_timestamp_seconds` | Gauge | `rule` | When the rule's last parity audit scanned |
 | `deltaglider_replication_parity_missing_objects` | Gauge | `rule` | Source objects missing on the destination in that audit |
 | `deltaglider_replication_parity_mismatched_objects` | Gauge | `rule` | Objects whose checksum differs between source and destination in that audit |
@@ -175,7 +175,7 @@ sum by (rule, trigger) (rate(deltaglider_replication_objects_copied_total[5m]))
 
 ## Label cardinality
 
-All label sets are bounded:
+All label sets are bounded by config, except the replication counters noted below:
 
 | Label | Max values |
 |---|---|
@@ -188,7 +188,7 @@ All label sets are bounded:
 | `rule` | one per configured replication rule on gauges; on counters, one per rule name seen since the process started |
 | `trigger` | 2 (event, reconcile) |
 
-No object keys in labels; replication rule names are operator-chosen config. No unbounded cardinality.
+No object keys in labels; replication rule names are operator-chosen config. The replication counters keep every rule name seen since the process started, so renaming rules adds series until a restart.
 
 ## What's NOT in `/_/metrics`
 

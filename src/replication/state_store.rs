@@ -325,8 +325,9 @@ impl ConfigDb {
         )
     }
 
-    /// For the health gauges: `(finished_at, errors)` of the rule's latest
-    /// settled run, if any (served by `idx_run_history_rule_finished`).
+    /// For the health gauges: `(finished_at, errors)` of the latest-finished
+    /// settled run among the rule's newest [`HEALTH_HISTORY_WINDOW`] runs.
+    /// The window keeps the read on `idx_run_history_rule` and bounded.
     pub fn replication_last_settled_run(
         &self,
         rule_name: &str,
@@ -334,25 +335,30 @@ impl ConfigDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT finished_at, errors FROM replication_run_history
-                 WHERE rule_name = ? AND finished_at IS NOT NULL
+                "SELECT finished_at, errors FROM (
+                    SELECT finished_at, errors FROM replication_run_history
+                     WHERE rule_name = ?1 ORDER BY started_at DESC LIMIT ?2)
+                 WHERE finished_at IS NOT NULL
                  ORDER BY finished_at DESC LIMIT 1",
-                [rule_name],
+                params![rule_name, HEALTH_HISTORY_WINDOW],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }
 
     /// For the health gauges: when a run of the rule last settled clean
-    /// (`succeeded`, no object error); served by `idx_run_history_rule_clean`.
+    /// (`succeeded`, no object error), among its newest
+    /// [`HEALTH_HISTORY_WINDOW`] runs.
     pub fn replication_last_clean_run_at(
         &self,
         rule_name: &str,
     ) -> Result<Option<i64>, ConfigDbError> {
         Ok(self.conn.query_row(
-            "SELECT MAX(finished_at) FROM replication_run_history
-             WHERE rule_name = ? AND status = 'succeeded' AND errors = 0",
-            [rule_name],
+            "SELECT MAX(finished_at) FROM (
+                SELECT finished_at, status, errors FROM replication_run_history
+                 WHERE rule_name = ?1 ORDER BY started_at DESC LIMIT ?2)
+             WHERE status = 'succeeded' AND errors = 0",
+            params![rule_name, HEALTH_HISTORY_WINDOW],
             |r| r.get(0),
         )?)
     }
@@ -1061,6 +1067,9 @@ impl ConfigDb {
             .optional()?)
     }
 }
+
+/// How many of a rule's newest runs the health gauges look at.
+pub const HEALTH_HISTORY_WINDOW: i64 = 1_000;
 
 /// The cached parity result row (the background-job state the UI polls).
 #[derive(Debug, Clone, PartialEq, Eq)]

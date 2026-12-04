@@ -553,8 +553,8 @@ async fn apply_action(
                     let outcome = copy_object_with_retries(engine, transfer).await?;
                     // Emit ReplicationObjectCopied so the chain is observable
                     // (mirrors the reconcile worker).
-                    emit_replication_copied(db, rule, key, &dest_key, outcome.bytes_copied).await;
                     super::health::count(&rule.name, "event", 1, 0);
+                    emit_replication_copied(db, rule, key, &dest_key, outcome.bytes_copied).await;
                     Ok(())
                 }
                 Decision::Skip { .. } => Ok(()),

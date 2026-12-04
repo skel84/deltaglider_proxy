@@ -21,7 +21,7 @@ use crate::config::SharedConfig;
 use crate::config_db::ConfigDb;
 use crate::config_sections::ReplicationRule;
 use crate::event_outbox::current_unix_seconds;
-use prometheus::{IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
+use prometheus::{IntCounterVec, IntGaugeVec, Opts, Registry};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 
@@ -93,10 +93,15 @@ pub static PARITY_IN_SYNC: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         "1 when the rule's last parity audit found the copies in sync (strict: unverifiable objects and truncated scans count against it)",
     )
 });
-pub static EVENTS_PAST_CURSOR: LazyLock<IntGauge> = LazyLock::new(|| {
-    IntGauge::new(
-        "deltaglider_replication_events_past_cursor",
-        "Outbox events past the shared replication cursor, any bucket (capped at 10000)",
+pub static EVENTS_PAST_CURSOR: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    // No labels, but a Vec: absent until the first sample, so a node whose
+    // refresher never started exports nothing rather than a false 0.
+    IntGaugeVec::new(
+        Opts::new(
+            "deltaglider_replication_events_past_cursor",
+            "Outbox events past the shared replication cursor, any bucket (capped at 10000)",
+        ),
+        &[],
     )
     .expect("valid metric")
 });
@@ -168,7 +173,7 @@ pub fn spawn_refresher(config: SharedConfig, db: Arc<Mutex<ConfigDb>>) {
                 for g in gauges() {
                     g.reset();
                 }
-                EVENTS_PAST_CURSOR.set(0);
+                EVENTS_PAST_CURSOR.reset();
             }
         }
     });
@@ -218,7 +223,9 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
             }
         }
     }
-    EVENTS_PAST_CURSOR.set(past_cursor);
+    EVENTS_PAST_CURSOR
+        .with_label_values(&[] as &[&str])
+        .set(past_cursor);
     for (g, name, v) in &values {
         g.with_label_values(&[name]).set(*v);
     }
@@ -386,7 +393,10 @@ mod tests {
         let get = |g: &IntGaugeVec| g.with_label_values(&[NAME]).get();
         assert_eq!(get(&PENDING_EVENTS), 2);
         assert_eq!(get(&OLDEST_PENDING_AGE), 300);
-        assert_eq!(EVENTS_PAST_CURSOR.get(), 3);
+        assert_eq!(
+            EVENTS_PAST_CURSOR.with_label_values(&[] as &[&str]).get(),
+            3
+        );
         assert_eq!(get(&LAST_RUN_TIMESTAMP), 310);
         assert_eq!(get(&LAST_RUN_ERRORS), 2);
         assert_eq!(get(&LAST_SUCCESS_TIMESTAMP), 210);

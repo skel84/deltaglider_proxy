@@ -9,7 +9,7 @@
 use crate::iam::{IamUser, Permission};
 use rusqlite::{params, Connection};
 use std::path::{Path, PathBuf};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Encrypted configuration database (SQLCipher).
 pub struct ConfigDb {
@@ -723,21 +723,6 @@ impl ConfigDb {
                 "Migrated config DB schema from v{} to v19 (replication parity result cache)",
                 version
             );
-        }
-
-        // Health-gauge lookups by finish time (`replication::health`). Plain
-        // idempotent indexes, not a schema version: config sync refuses peers
-        // on another version, so a bump would stall IAM sync mid-rollout.
-        // Best effort: an open error here reads as a wrong password at boot,
-        // and the queries work without the indexes, only slower.
-        if let Err(e) = conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_run_history_rule_finished
-                ON replication_run_history(rule_name, finished_at);
-             CREATE INDEX IF NOT EXISTS idx_run_history_rule_clean
-                ON replication_run_history(rule_name, finished_at)
-                WHERE status = 'succeeded' AND errors = 0;",
-        ) {
-            warn!("Config DB: replication run-history indexes not created: {e}");
         }
 
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
