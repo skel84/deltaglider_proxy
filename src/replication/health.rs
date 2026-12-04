@@ -39,6 +39,12 @@ fn counter(name: &str, help: &str) -> IntCounterVec {
     IntCounterVec::new(Opts::new(name, help), &["rule", "trigger"]).expect("valid metric")
 }
 
+pub static RULE_ENABLED: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+    gauge(
+        "deltaglider_replication_rule_enabled",
+        "1 for an enabled rule, 0 for a disabled one, from config alone",
+    )
+});
 pub static PENDING_EVENTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     gauge(
         "deltaglider_replication_pending_events",
@@ -118,8 +124,9 @@ pub static FAILURES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     )
 });
 
-fn gauges() -> [&'static IntGaugeVec; 9] {
+fn gauges() -> [&'static IntGaugeVec; 10] {
     [
+        &RULE_ENABLED,
         &PENDING_EVENTS,
         &OLDEST_PENDING_AGE,
         &LAST_RUN_TIMESTAMP,
@@ -201,6 +208,7 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
     };
     for rule in rules {
         let name = rule.name.as_str();
+        values.push((&RULE_ENABLED, name, i64::from(rule.enabled)));
         if let (true, Some(rows)) = (rule.enabled, &tail) {
             let (pending, oldest) = backlog(rule, rows);
             values.push((&PENDING_EVENTS, name, pending));
@@ -395,6 +403,7 @@ mod tests {
 
         refresh(&db, std::slice::from_ref(&r), 400);
         let get = |g: &IntGaugeVec| g.with_label_values(&[NAME]).get();
+        assert_eq!(get(&RULE_ENABLED), 1);
         assert_eq!(get(&PENDING_EVENTS), 2);
         assert_eq!(get(&OLDEST_PENDING_AGE), 300);
         assert_eq!(
@@ -436,7 +445,7 @@ mod tests {
             .chain(FAILURES.desc())
             .map(|d| d.fq_name.clone())
             .collect();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 13);
         for name in names {
             assert!(
                 doc.contains(&format!("`{name}`")),

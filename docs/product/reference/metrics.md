@@ -146,6 +146,7 @@ Per-rule health, labelled only by `rule`. A background task refreshes the gauges
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
+| `deltaglider_replication_rule_enabled` | Gauge | `rule` | `1` for an enabled rule, `0` for a disabled one. It comes from config alone, so every configured rule has it while replication is on |
 | `deltaglider_replication_events_past_cursor` | Gauge | — | Events past the instance's one shared replication cursor, in any bucket, capped at 10,000. At 10,000 the per-rule backlog gauges below are lower bounds. It also reads 10,000 when the outbox cannot be read, and it is absent until the first sample and while replication is off |
 | `deltaglider_replication_pending_events` | Gauge | `rule` | Cursor-relative backlog: of the first 10,000 events past the cursor, those the drain routes to the rule (user objects of the source bucket under the source prefix; include and exclude globs are applied later and do not reduce it). The cursor stops at the first event a rule failed on, so the gauge counts events every rule already handled until the failing key settles. Compaction folds a key's events into one action, and a failed action holds the key's last event, so the key's earlier events in the same drain can fall behind the cursor and out of the gauge |
 | `deltaglider_replication_oldest_pending_event_age_seconds` | Gauge | `rule` | Age of the earliest `occurred_at` among those events; 0 when there are none. It grows while a held key fails, and while the instance runs the rule's reconcile (the consumer holds the rule's events until the run ends) |
@@ -170,7 +171,7 @@ max by (rule) (deltaglider_replication_oldest_pending_event_age_seconds)
 # Seconds since the last clean reconcile, across instances; +Inf for an
 # enabled rule with no clean run among its newest 1,000 (or none at all)
 time() - max by (rule) (deltaglider_replication_last_success_timestamp_seconds)
-  or max by (rule) (deltaglider_replication_pending_events) * 0 + Inf
+  or max by (rule) (deltaglider_replication_rule_enabled == 1) * 0 + Inf
 # Objects copied per second, by trigger, across instances
 sum by (rule, trigger) (rate(deltaglider_replication_objects_copied_total[5m]))
 ```
