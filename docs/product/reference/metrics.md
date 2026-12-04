@@ -167,10 +167,10 @@ A parity audit runs on one instance and its gauges stay on that instance until i
 # Lag of each rule, across instances: a lower bound while
 # max(deltaglider_replication_events_past_cursor) reads 10000
 max by (rule) (deltaglider_replication_oldest_pending_event_age_seconds)
-# Seconds since the last clean reconcile, across instances; +Inf for a rule
-# that has runs but no clean one among its newest 1,000
+# Seconds since the last clean reconcile, across instances; +Inf for an
+# enabled rule with no clean run among its newest 1,000 (or none at all)
 time() - max by (rule) (deltaglider_replication_last_success_timestamp_seconds)
-  or max by (rule) (deltaglider_replication_last_run_timestamp_seconds) * 0 + Inf
+  or max by (rule) (deltaglider_replication_pending_events) * 0 + Inf
 # Objects copied per second, by trigger, across instances
 sum by (rule, trigger) (rate(deltaglider_replication_objects_copied_total[5m]))
 ```

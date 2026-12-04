@@ -327,7 +327,9 @@ impl ConfigDb {
 
     /// For the health gauges: `(finished_at, errors)` of the latest-finished
     /// settled run among the rule's newest [`HEALTH_HISTORY_WINDOW`] runs.
-    /// The window keeps the read on `idx_run_history_rule` and bounded.
+    /// The window keeps the read on `idx_run_history_rule` and bounded (no
+    /// tie-break inside it: a sort would read past the limit); ties on
+    /// finish time go to the newer row.
     pub fn replication_last_settled_run(
         &self,
         rule_name: &str,
@@ -337,7 +339,7 @@ impl ConfigDb {
             .query_row(
                 "SELECT finished_at, errors FROM (
                     SELECT id, finished_at, errors FROM replication_run_history
-                     WHERE rule_name = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2)
+                     WHERE rule_name = ?1 ORDER BY started_at DESC LIMIT ?2)
                  WHERE finished_at IS NOT NULL
                  ORDER BY finished_at DESC, id DESC LIMIT 1",
                 params![rule_name, HEALTH_HISTORY_WINDOW],
@@ -356,7 +358,7 @@ impl ConfigDb {
         Ok(self.conn.query_row(
             "SELECT MAX(finished_at) FROM (
                 SELECT finished_at, status, errors FROM replication_run_history
-                 WHERE rule_name = ?1 ORDER BY started_at DESC, id DESC LIMIT ?2)
+                 WHERE rule_name = ?1 ORDER BY started_at DESC LIMIT ?2)
              WHERE status = 'succeeded' AND errors = 0",
             params![rule_name, HEALTH_HISTORY_WINDOW],
             |r| r.get(0),
