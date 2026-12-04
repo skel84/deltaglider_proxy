@@ -325,9 +325,8 @@ impl ConfigDb {
         )
     }
 
-    /// For the health gauges: `(finished_at, errors)` of the newest-started
-    /// settled run of the rule, if any. Ordered by `started_at` so the
-    /// `(rule_name, started_at)` index serves it.
+    /// For the health gauges: `(finished_at, errors)` of the rule's latest
+    /// settled run, if any (served by `idx_run_history_rule_finished`).
     pub fn replication_last_settled_run(
         &self,
         rule_name: &str,
@@ -337,31 +336,25 @@ impl ConfigDb {
             .query_row(
                 "SELECT finished_at, errors FROM replication_run_history
                  WHERE rule_name = ? AND finished_at IS NOT NULL
-                 ORDER BY started_at DESC, id DESC LIMIT 1",
+                 ORDER BY finished_at DESC LIMIT 1",
                 [rule_name],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
     }
 
-    /// For the health gauges: when the newest-started clean run of the rule
-    /// (`succeeded`, no object error) finished.
-    // ponytail: walks the rule's history back to its last clean run; add a
-    // last-clean column to replication_state if long failing streaks get slow.
+    /// For the health gauges: when a run of the rule last settled clean
+    /// (`succeeded`, no object error); served by `idx_run_history_rule_clean`.
     pub fn replication_last_clean_run_at(
         &self,
         rule_name: &str,
     ) -> Result<Option<i64>, ConfigDbError> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT finished_at FROM replication_run_history
-                 WHERE rule_name = ? AND status = 'succeeded' AND errors = 0
-                 ORDER BY started_at DESC, id DESC LIMIT 1",
-                [rule_name],
-                |r| r.get(0),
-            )
-            .optional()?)
+        Ok(self.conn.query_row(
+            "SELECT MAX(finished_at) FROM replication_run_history
+             WHERE rule_name = ? AND status = 'succeeded' AND errors = 0",
+            [rule_name],
+            |r| r.get(0),
+        )?)
     }
 
     /// Begin a new run. Returns the newly-assigned history row id.

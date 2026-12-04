@@ -725,6 +725,17 @@ impl ConfigDb {
             );
         }
 
+        // Health-gauge lookups by finish time (`replication::health`). Plain
+        // idempotent indexes, not a schema version: config sync refuses peers
+        // on another version, so a bump would stall IAM sync mid-rollout.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_run_history_rule_finished
+                ON replication_run_history(rule_name, finished_at);
+             CREATE INDEX IF NOT EXISTS idx_run_history_rule_clean
+                ON replication_run_history(rule_name, finished_at)
+                WHERE status = 'succeeded' AND errors = 0;",
+        )?;
+
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         debug!("Config DB schema at version {}", SCHEMA_VERSION);
         Ok(())

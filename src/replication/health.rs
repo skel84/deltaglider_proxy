@@ -21,12 +21,13 @@ use crate::config::SharedConfig;
 use crate::config_db::ConfigDb;
 use crate::config_sections::ReplicationRule;
 use crate::event_outbox::current_unix_seconds;
-use prometheus::{IntCounterVec, IntGaugeVec, Opts, Registry};
+use prometheus::{IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Mutex;
 
 /// The most outbox rows past the cursor one refresh reads. With more, the
-/// backlog gauges saturate (see [`backlog`]).
+/// per-rule backlog gauges are lower bounds and [`EVENTS_PAST_CURSOR`] reads
+/// this value.
 // ponytail: bounded scan; count exactly if alerts ever need values above it.
 pub const PENDING_SCAN_CAP: u32 = 10_000;
 
@@ -41,13 +42,13 @@ fn counter(name: &str, help: &str) -> IntCounterVec {
 pub static PENDING_EVENTS: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     gauge(
         "deltaglider_replication_pending_events",
-        "Outbox events the rule's drain routes, past the replication cursor (saturates at 10000)",
+        "Outbox events the rule's drain routes, among the first 10000 past the replication cursor",
     )
 });
 pub static OLDEST_PENDING_AGE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     gauge(
         "deltaglider_replication_oldest_pending_event_age_seconds",
-        "Age of the oldest event the rule's drain routes, past the replication cursor (0 when none)",
+        "Age of the earliest event the rule's drain routes, among the first 10000 past the replication cursor (0 when none)",
     )
 });
 pub static LAST_RUN_TIMESTAMP: LazyLock<IntGaugeVec> = LazyLock::new(|| {
@@ -92,6 +93,13 @@ pub static PARITY_IN_SYNC: LazyLock<IntGaugeVec> = LazyLock::new(|| {
         "1 when the rule's last parity audit found the copies in sync (strict: unverifiable objects and truncated scans count against it)",
     )
 });
+pub static EVENTS_PAST_CURSOR: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::new(
+        "deltaglider_replication_events_past_cursor",
+        "Outbox events past the shared replication cursor, any bucket (capped at 10000)",
+    )
+    .expect("valid metric")
+});
 pub static OBJECTS_COPIED: LazyLock<IntCounterVec> = LazyLock::new(|| {
     counter(
         "deltaglider_replication_objects_copied_total",
@@ -124,6 +132,7 @@ pub fn register(registry: &Registry) -> prometheus::Result<()> {
     for g in gauges() {
         registry.register(Box::new(g.clone()))?;
     }
+    registry.register(Box::new(EVENTS_PAST_CURSOR.clone()))?;
     registry.register(Box::new(OBJECTS_COPIED.clone()))?;
     registry.register(Box::new(FAILURES.clone()))
 }
@@ -138,7 +147,8 @@ pub fn count(rule: &str, trigger: &str, copied: u64, failed: u64) {
 }
 
 /// Refresh the gauges every `replication.tick_interval` from the current
-/// config. Replication off: no gauge, and only configured rules keep counters.
+/// config. Replication off: no gauge. Counters stay until restart, so a
+/// rule's totals never vanish under a config change.
 pub fn spawn_refresher(config: SharedConfig, db: Arc<Mutex<ConfigDb>>) {
     tokio::spawn(async move {
         loop {
@@ -158,14 +168,14 @@ pub fn spawn_refresher(config: SharedConfig, db: Arc<Mutex<ConfigDb>>) {
                 for g in gauges() {
                     g.reset();
                 }
-                prune_counters(&replication.rules);
+                EVENTS_PAST_CURSOR.set(0);
             }
         }
     });
 }
 
 /// Recompute the gauges of `rules` from `db`. A read that fails leaves that
-/// gauge unset for this round; removed rules drop out.
+/// gauge unset for this round; removed rules' gauges drop out.
 pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
     // Read everything first, then update in place: a scrape never sees the
     // gauges empty while the reads run.
@@ -183,7 +193,7 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
     for rule in rules {
         let name = rule.name.as_str();
         if let (true, Some(rows)) = (rule.enabled, &tail) {
-            let (pending, oldest) = backlog(rule, rows, rows.len() >= PENDING_SCAN_CAP as usize);
+            let (pending, oldest) = backlog(rule, rows);
             values.push((&PENDING_EVENTS, name, pending));
             let age = oldest.map_or(0, |t| now.saturating_sub(t).max(0));
             values.push((&OLDEST_PENDING_AGE, name, age));
@@ -204,6 +214,7 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
             }
         }
     }
+    EVENTS_PAST_CURSOR.set(tail.as_ref().map_or(0, |rows| rows.len() as i64));
     for (g, name, v) in &values {
         g.with_label_values(&[name]).set(*v);
     }
@@ -214,19 +225,6 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
                 .any(|(vg, n, _)| std::ptr::eq(*vg, g) && *n == rule)
             {
                 let _ = g.remove_label_values(&[&rule]);
-            }
-        }
-    }
-    prune_counters(rules);
-}
-
-/// Drop the counters of rules no longer configured (a rule re-added under
-/// its name restarts from 0, which `rate()` reads as a counter reset).
-fn prune_counters(rules: &[ReplicationRule]) {
-    for c in [&*OBJECTS_COPIED, &*FAILURES] {
-        for (rule, trigger) in series(c) {
-            if !rules.iter().any(|r| r.name == rule) {
-                let _ = c.remove_label_values(&[&rule, &trigger]);
             }
         }
     }
@@ -252,24 +250,14 @@ fn series(c: &dyn prometheus::core::Collector) -> Vec<(String, String)> {
 /// Pure: of `rows` (`(occurred_at, bucket, key)` past the cursor), how many
 /// the drain routes to `rule` (the same [`match_rules`] predicate: globs are
 /// applied later, by the planner) and the earliest `occurred_at` among them.
-/// `truncated`: more rows lie past the read window, so the true backlog is
-/// unknown and the gauges saturate: the cap, and the earliest time of the
-/// whole window (the shared cursor is held at least that long).
-fn backlog(
-    rule: &ReplicationRule,
-    rows: &[(i64, String, String)],
-    truncated: bool,
-) -> (i64, Option<i64>) {
+fn backlog(rule: &ReplicationRule, rows: &[(i64, String, String)]) -> (i64, Option<i64>) {
     let mut pending = 0i64;
     let mut oldest: Option<i64> = None;
     for (at, bucket, key) in rows {
-        if truncated || !match_rules(std::slice::from_ref(rule), bucket, key).is_empty() {
+        if !match_rules(std::slice::from_ref(rule), bucket, key).is_empty() {
             oldest = Some(oldest.map_or(*at, |o| o.min(*at)));
             pending += 1;
         }
-    }
-    if truncated {
-        pending = i64::from(PENDING_SCAN_CAP);
     }
     (pending, oldest)
 }
@@ -338,17 +326,9 @@ mod tests {
             (14, "releases", "fw/.deltaglider/x.db"), // internal
             (8, "releases", "fw/b.bin"),              // routed, earliest (a late batch row)
         ]);
-        assert_eq!(
-            backlog(&rule("fw", &["**/*.tmp"]), &rows, false),
-            (3, Some(8))
-        );
-        assert_eq!(backlog(&rule("", &[]), &rows, false), (4, Some(8)));
-        assert_eq!(backlog(&rule("none", &[]), &rows, false), (0, None));
-        // Past the read window the gauges saturate.
-        assert_eq!(
-            backlog(&rule("none", &[]), &rows, true),
-            (i64::from(PENDING_SCAN_CAP), Some(8))
-        );
+        assert_eq!(backlog(&rule("fw", &["**/*.tmp"]), &rows), (3, Some(8)));
+        assert_eq!(backlog(&rule("", &[]), &rows), (4, Some(8)));
+        assert_eq!(backlog(&rule("none", &[]), &rows), (0, None));
     }
 
     fn has_series(g: &IntGaugeVec, name: &str) -> bool {
@@ -402,6 +382,7 @@ mod tests {
         let get = |g: &IntGaugeVec| g.with_label_values(&[NAME]).get();
         assert_eq!(get(&PENDING_EVENTS), 2);
         assert_eq!(get(&OLDEST_PENDING_AGE), 300);
+        assert_eq!(EVENTS_PAST_CURSOR.get(), 3);
         assert_eq!(get(&LAST_RUN_TIMESTAMP), 310);
         assert_eq!(get(&LAST_RUN_ERRORS), 2);
         assert_eq!(get(&LAST_SUCCESS_TIMESTAMP), 210);
@@ -413,12 +394,12 @@ mod tests {
         assert_eq!(get(&PENDING_EVENTS), 1);
         assert_eq!(get(&OLDEST_PENDING_AGE), 250);
 
-        // A removed rule drops out.
+        // A removed rule's gauges drop out; its counters stay.
         count(NAME, "event", 1, 0);
         refresh(&db, &[], 400);
         assert!(!has_series(&PENDING_EVENTS, NAME));
         assert!(!has_series(&LAST_RUN_TIMESTAMP, NAME));
-        assert!(series(&*OBJECTS_COPIED).iter().all(|(r, _)| r != NAME));
+        assert!(series(&*OBJECTS_COPIED).iter().any(|(r, _)| r == NAME));
     }
 
     #[test]
@@ -432,11 +413,12 @@ mod tests {
         let names: Vec<String> = gauges()
             .iter()
             .flat_map(|g| g.desc())
+            .chain(EVENTS_PAST_CURSOR.desc())
             .chain(OBJECTS_COPIED.desc())
             .chain(FAILURES.desc())
             .map(|d| d.fq_name.clone())
             .collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 12);
         for name in names {
             assert!(
                 doc.contains(&format!("`{name}`")),

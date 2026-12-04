@@ -332,8 +332,6 @@ pub async fn run_rule(
         // ConfigDb error is surfaced here (the first one wins).
         for res in object_results {
             let res = res?;
-            // Counted per page: the copies stand even if the run later fails.
-            super::health::count(&rule.name, "reconcile", res.objects_copied.max(0) as u64, 0);
             totals.objects_copied += res.objects_copied;
             totals.objects_skipped += res.objects_skipped;
             totals.bytes_copied += res.bytes_copied;
@@ -552,6 +550,8 @@ async fn copy_one_object(
     match copy_result {
         Ok(outcome) => {
             let bytes_copied = outcome.bytes_copied;
+            // Counted here: the copy stands even if a DB write below fails.
+            super::health::count(rule_name, "reconcile", 1, 0);
             out.objects_copied = 1;
             out.bytes_copied = bytes_copied as i64;
             // Only the fast path is counted; bytes_egress_saved is computed once
