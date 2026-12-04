@@ -206,13 +206,18 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
         }
         Ok(Some(Err(_))) | Err(_) => (None, i64::from(PENDING_SCAN_CAP)),
     };
-    let mut seen = std::collections::HashSet::new();
+    // Duplicate names: the workers run every enabled entry, so a name's
+    // first enabled entry stands for it, else its first entry.
+    let mut effective: Vec<&ReplicationRule> = Vec::new();
     for rule in rules {
-        let name = rule.name.as_str();
-        // Duplicate names: the first entry wins, as in the workers.
-        if !seen.insert(name) {
-            continue;
+        match effective.iter_mut().find(|e| e.name == rule.name) {
+            Some(e) if !e.enabled && rule.enabled => *e = rule,
+            Some(_) => {}
+            None => effective.push(rule),
         }
+    }
+    for rule in effective {
+        let name = rule.name.as_str();
         values.push((&RULE_ENABLED, name, i64::from(rule.enabled)));
         if let (true, Some(rows)) = (rule.enabled, &tail) {
             let (pending, oldest) = backlog(rule, rows);
@@ -406,10 +411,12 @@ mod tests {
         db.replication_finish_run(retry, NAME, "failed", 310, Default::default(), 0)
             .unwrap();
 
-        // A disabled duplicate after the rule does not override it.
+        // A disabled duplicate, before or after, does not hide the rule.
         let mut dup = r.clone();
         dup.enabled = false;
-        refresh(&db, &[r.clone(), dup], 400);
+        refresh(&db, &[r.clone(), dup.clone()], 400);
+        assert_eq!(RULE_ENABLED.with_label_values(&[NAME]).get(), 1);
+        refresh(&db, &[dup, r.clone()], 400);
         let get = |g: &IntGaugeVec| g.with_label_values(&[NAME]).get();
         assert_eq!(get(&RULE_ENABLED), 1);
         assert_eq!(get(&PENDING_EVENTS), 2);
