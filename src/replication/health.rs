@@ -206,21 +206,23 @@ pub fn refresh(db: &ConfigDb, rules: &[ReplicationRule], now: i64) {
         }
         Ok(Some(Err(_))) | Err(_) => (None, i64::from(PENDING_SCAN_CAP)),
     };
-    // Duplicate names: the workers run every enabled entry, so a name's
-    // first enabled entry stands for it, else its first entry.
-    let mut effective: Vec<&ReplicationRule> = Vec::new();
+    // Duplicate names: the workers run every enabled entry, so a name is
+    // enabled if any entry is, and its backlog covers all enabled entries.
+    let mut names: Vec<&str> = Vec::new();
     for rule in rules {
-        match effective.iter_mut().find(|e| e.name == rule.name) {
-            Some(e) if !e.enabled && rule.enabled => *e = rule,
-            Some(_) => {}
-            None => effective.push(rule),
+        if !names.contains(&rule.name.as_str()) {
+            names.push(&rule.name);
         }
     }
-    for rule in effective {
-        let name = rule.name.as_str();
-        values.push((&RULE_ENABLED, name, i64::from(rule.enabled)));
-        if let (true, Some(rows)) = (rule.enabled, &tail) {
-            let (pending, oldest) = backlog(rule, rows);
+    for name in names {
+        let enabled: Vec<ReplicationRule> = rules
+            .iter()
+            .filter(|r| r.enabled && r.name == name)
+            .cloned()
+            .collect();
+        values.push((&RULE_ENABLED, name, i64::from(!enabled.is_empty())));
+        if let (false, Some(rows)) = (enabled.is_empty(), &tail) {
+            let (pending, oldest) = backlog(&enabled, rows);
             values.push((&PENDING_EVENTS, name, pending));
             let age = oldest.map_or(0, |t| now.saturating_sub(t).max(0));
             values.push((&OLDEST_PENDING_AGE, name, age));
@@ -279,11 +281,11 @@ fn series(c: &dyn prometheus::core::Collector) -> Vec<(String, String)> {
 /// Pure: of `rows` (`(occurred_at, bucket, key)` past the cursor), how many
 /// the drain routes to `rule` (the same [`match_rules`] predicate: globs are
 /// applied later, by the planner) and the earliest `occurred_at` among them.
-fn backlog(rule: &ReplicationRule, rows: &[(i64, String, String)]) -> (i64, Option<i64>) {
+fn backlog(rules: &[ReplicationRule], rows: &[(i64, String, String)]) -> (i64, Option<i64>) {
     let mut pending = 0i64;
     let mut oldest: Option<i64> = None;
     for (at, bucket, key) in rows {
-        if !match_rules(std::slice::from_ref(rule), bucket, key).is_empty() {
+        if !match_rules(rules, bucket, key).is_empty() {
             oldest = Some(oldest.map_or(*at, |o| o.min(*at)));
             pending += 1;
         }
@@ -355,9 +357,12 @@ mod tests {
             (14, "releases", "fw/.deltaglider/x.db"), // internal
             (8, "releases", "fw/b.bin"),              // routed, earliest (a late batch row)
         ]);
-        assert_eq!(backlog(&rule("fw", &["**/*.tmp"]), &rows), (3, Some(8)));
-        assert_eq!(backlog(&rule("", &[]), &rows), (4, Some(8)));
-        assert_eq!(backlog(&rule("none", &[]), &rows), (0, None));
+        assert_eq!(backlog(&[rule("fw", &["**/*.tmp"])], &rows), (3, Some(8)));
+        assert_eq!(backlog(&[rule("", &[])], &rows), (4, Some(8)));
+        assert_eq!(backlog(&[rule("none", &[])], &rows), (0, None));
+        // Enabled entries sharing a name: a row counts once, from any entry.
+        let shared = [rule("fw", &[]), rule("other", &[]), rule("fw", &[])];
+        assert_eq!(backlog(&shared, &rows), (4, Some(8)));
     }
 
     fn has_series(g: &IntGaugeVec, name: &str) -> bool {
