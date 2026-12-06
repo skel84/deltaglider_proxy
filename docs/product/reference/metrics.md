@@ -171,7 +171,7 @@ max by (rule) (deltaglider_replication_oldest_pending_event_age_seconds)
 # Errors of each rule's newest finished run, across instances
 max by (rule) (
   deltaglider_replication_last_run_errors
-  and on (rule, instance)
+  and
   (deltaglider_replication_last_run_timestamp_seconds
      == on (rule) group_left
    max by (rule) (deltaglider_replication_last_run_timestamp_seconds))
