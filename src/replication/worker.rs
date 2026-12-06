@@ -804,6 +804,10 @@ async fn run_delete_pass(
                     "replication rule '{}' delete-pass list page {} failed: {}",
                     rule.name, page_idx, e
                 );
+                // Count first: the caller settles the run even when the
+                // failure record below cannot be written.
+                totals.errors += 1;
+                *had_any_error = true;
                 log_failure(
                     &db,
                     &rule.name,
@@ -814,8 +818,6 @@ async fn run_delete_pass(
                     max_failures_retained,
                 )
                 .await?;
-                totals.errors += 1;
-                *had_any_error = true;
                 return Ok(());
             }
         };

@@ -142,7 +142,7 @@ Auth metrics stay at zero when SigV4 is disabled.
 
 ## Replication health
 
-Per-rule health, labelled only by `rule`. A background task refreshes the gauges every `replication.tick_interval`, independently of the event drain, so a slow copy does not freeze them. The values are per instance. Config sync may upload the whole config DB, but peers merge only its IAM tables, so each instance keeps its own event outbox and replication cursor, and a reconcile run or a parity audit is recorded only on the instance that ran it. Aggregate the lag and run gauges across instances with `max by (rule)` and the counters with `sum by (rule, trigger)`. A removed rule's gauges drop out; its counters stay until the process restarts.
+Per-rule health, labelled only by `rule`. A background task refreshes the gauges every `replication.tick_interval`, independently of the event drain, so a slow copy does not freeze them. The values are per instance. Config sync may upload the whole config DB, but peers merge only its IAM tables, so each instance keeps its own event outbox and replication cursor, and a reconcile run or a parity audit is recorded only on the instance that ran it. Aggregate the lag gauges across instances with `max by (rule)` and the counters with `sum by (rule, trigger)`. For the last run, take the error count from the instance with the newest finish (see the examples below); a separate `max by (rule)` of the errors is the worst-instance view. A removed rule's gauges drop out; its counters stay until the process restarts.
 
 | Metric | Type | Labels | Description |
 |---|---|---|---|
@@ -168,6 +168,15 @@ A parity audit runs on one instance and its gauges stay on that instance until i
 # Lag of each rule, across instances: a lower bound while
 # max(deltaglider_replication_events_past_cursor) reads 10000
 max by (rule) (deltaglider_replication_oldest_pending_event_age_seconds)
+# Errors of each rule's newest finished run, across instances
+max by (rule) (
+  deltaglider_replication_last_run_errors
+  and on (rule, instance)
+  (deltaglider_replication_last_run_timestamp_seconds
+     == on (rule) group_left
+   max by (rule) (deltaglider_replication_last_run_timestamp_seconds))
+)
+
 # Seconds since the last clean reconcile of each enabled rule, across
 # instances; +Inf with no clean run among its newest 1,000 (or none at all)
 (
