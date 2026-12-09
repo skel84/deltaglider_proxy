@@ -203,6 +203,7 @@ const FIXTURES: { label: string; outcome: ParityOutcome }[] = [
   { label: 'skip-if-dest-exists (the lie)', outcome: skipLie },
 ];
 
+// eslint-disable-next-line react-refresh/only-export-components -- entry page, nothing imports it
 function Storyboard() {
   const c = useColors();
   const [i, setI] = useState(0);
