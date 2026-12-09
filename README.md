@@ -287,7 +287,7 @@ The docs follow [Diátaxis](https://diataxis.fr) — every page is exactly one o
 Plus the [FAQ index](docs/product/faq.md).
 
 **Contributor-only** (not in the binary):
-- [Contributing](docs/dev/contributing.md) · [Releasing](docs/dev/releasing.md) · [CI infrastructure](docs/dev/ci-infra.md) · [Historical design docs](docs/dev/historical/)
+- [Contributing](docs/dev/contributing.md) · [Releasing](docs/dev/releasing.md) · [CI infrastructure](docs/dev/ci-infra.md) · [ConnectedCare delivery](docs/dev/connectedcare-delivery.md) · [Historical design docs](docs/dev/historical/)
 
 ## License
 

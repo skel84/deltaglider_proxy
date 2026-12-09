@@ -1,0 +1,256 @@
+# yamllint disable rule:line-length
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: deltaglider-proxy-buildkit
+  labels:
+    pipelines.openshift.io/runtime: generic
+    pipelines.openshift.io/strategy: docker
+    pipelines.openshift.io/used-by: build-cloud
+spec:
+  description: >-
+    Native Konflux pipeline for the private DeltaGlider Proxy source. It restores
+    the trusted source artifact, uses the shared BuildKit daemon through an
+    unprivileged client, and emits immutable image and source results.
+  params:
+    - name: git-url
+      type: string
+    - name: revision
+      type: string
+      default: ""
+    - name: output-image
+      type: string
+    - name: path-context
+      type: string
+      default: .
+    - name: dockerfile
+      type: string
+      default: Dockerfile
+    - name: skip-checks
+      type: string
+      default: "false"
+    - name: prefetch-input
+      type: string
+      default: ""
+    - name: image-expires-after
+      type: string
+      default: ""
+    - name: build-image-index
+      type: string
+      default: "false"
+    - name: buildah-format
+      type: string
+      default: docker
+    - name: enable-cache-proxy
+      type: string
+      default: "false"
+    - name: enable-package-registry-proxy
+      type: string
+      default: "true"
+  results:
+    - name: IMAGE_URL
+      value: $(tasks.build-container.results.IMAGE_URL)
+    - name: IMAGE_DIGEST
+      value: $(tasks.build-container.results.IMAGE_DIGEST)
+    - name: IMAGE_REF
+      value: $(tasks.build-container.results.IMAGE_REF)
+    - name: CHAINS-GIT_URL
+      value: $(tasks.build-container.results.CHAINS-GIT_URL)
+    - name: CHAINS-GIT_COMMIT
+      value: $(tasks.build-container.results.CHAINS-GIT_COMMIT)
+  tasks:
+    - name: init
+      params:
+        - name: enable-cache-proxy
+          value: $(params.enable-cache-proxy)
+      taskRef:
+        resolver: bundles
+        params:
+          - name: name
+            value: init
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-init:0.4@sha256:b797dd453ddad669365de6de4649e3a9e37e77aa26eb9862ca079a36cbfe64a4
+          - name: kind
+            value: task
+    - name: clone-repository
+      runAfter:
+        - init
+      params:
+        - name: url
+          value: $(params.git-url)
+        - name: revision
+          value: $(params.revision)
+        - name: ociStorage
+          value: $(params.output-image).git
+        - name: ociArtifactExpiresAfter
+          value: $(params.image-expires-after)
+      taskRef:
+        resolver: bundles
+        params:
+          - name: name
+            value: git-clone-oci-ta-min
+          - name: bundle
+            value: quay.io/konflux-ci/tekton-catalog/task-git-clone-oci-ta-min:0.1@sha256:ad1487d03967da7e9e032ba47b094ebf7e46c8e6f5d47faa9f8c15e1617fb208
+          - name: kind
+            value: task
+      workspaces:
+        - name: basic-auth
+          workspace: git-auth
+    - name: build-container
+      runAfter:
+        - clone-repository
+      params:
+        - name: IMAGE
+          value: $(params.output-image)
+        - name: SOURCE_ARTIFACT
+          value: $(tasks.clone-repository.results.SOURCE_ARTIFACT)
+        - name: COMMIT_SHA
+          value: $(tasks.clone-repository.results.commit)
+        - name: SOURCE_URL
+          value: $(tasks.clone-repository.results.url)
+        - name: DOCKERFILE
+          value: $(params.dockerfile)
+        - name: CONTEXT
+          value: $(params.path-context)
+      taskSpec:
+        params:
+          - name: IMAGE
+            type: string
+          - name: SOURCE_ARTIFACT
+            type: string
+          - name: COMMIT_SHA
+            type: string
+          - name: SOURCE_URL
+            type: string
+          - name: DOCKERFILE
+            type: string
+          - name: CONTEXT
+            type: string
+        results:
+          - name: IMAGE_URL
+          - name: IMAGE_DIGEST
+          - name: IMAGE_REF
+          - name: CHAINS-GIT_URL
+          - name: CHAINS-GIT_COMMIT
+        volumes:
+          - name: workdir
+            emptyDir: {}
+          - name: registry-auth
+            secret:
+              secretName: deltaglider-proxy-konflux-registry
+              items:
+                - key: .dockerconfigjson
+                  path: config.json
+        stepTemplate:
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          env:
+            - name: AUTHFILE
+              value: /workspace/registry-auth/config.json
+            - name: DOCKER_CONFIG
+              value: /workspace/registry-auth
+          volumeMounts:
+            - name: workdir
+              mountPath: /var/workdir
+            - name: registry-auth
+              mountPath: /workspace/registry-auth
+              readOnly: true
+          computeResources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+        steps:
+          - name: use-trusted-artifact
+            image: quay.io/konflux-ci/build-trusted-artifacts@sha256:7c51a3530f239323442e28ea7dace8b88a14638d823d5eaa8514843c33b03c02
+            args:
+              - use
+              - $(params.SOURCE_ARTIFACT)=/var/workdir/source
+          - name: build
+            image: moby/buildkit@sha256:79cc6476ab1a3371c9afd8b44e7c55610057c43e18d9b39b68e2b0c2475cc1b6
+            env:
+              - name: OUTPUT_IMAGE
+                value: $(params.IMAGE)
+              - name: SOURCE_REVISION
+                value: $(params.COMMIT_SHA)
+              - name: SOURCE_URL
+                value: $(params.SOURCE_URL)
+              - name: BUILD_CONTEXT
+                value: $(params.CONTEXT)
+              - name: BUILD_DOCKERFILE
+                value: $(params.DOCKERFILE)
+            script: |
+              #!/bin/sh
+              set -eu
+              case "$OUTPUT_IMAGE" in
+                harbor.mgmt-cicd.connectedcare.io/runtime-integration/deltaglider-proxy:*) ;;
+                *) echo 'Refusing publication outside the DeltaGlider Proxy repository' >&2; exit 1 ;;
+              esac
+              printf '%s' "$SOURCE_REVISION" | grep -Eq '^[0-9a-f]{40}$'
+              test "$SOURCE_URL" = 'https://github.com/BEWATEC-Berlin/deltaglider-proxy'
+              test "$BUILD_CONTEXT" = '.'
+              test "$BUILD_DOCKERFILE" = 'Dockerfile'
+              buildctl --addr=tcp://buildkitd.ci-system.svc.cluster.local:1234 build \
+                --metadata-file=/var/workdir/buildkit-metadata.json \
+                --frontend=dockerfile.v0 \
+                --local=context=/var/workdir/source \
+                --local=dockerfile=/var/workdir/source \
+                --opt=filename="$BUILD_DOCKERFILE" \
+                --opt=platform=linux/amd64 \
+                --opt=label:org.opencontainers.image.source="$SOURCE_URL" \
+                --opt=label:org.opencontainers.image.revision="$SOURCE_REVISION" \
+                --output=type=image,name="$OUTPUT_IMAGE",push=true,registry.insecure=true
+              digest="$(sed -n 's/.*"containerimage.digest"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /var/workdir/buildkit-metadata.json | head -n1)"
+              printf '%s' "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+              printf '%s' "$OUTPUT_IMAGE" > "$(results.IMAGE_URL.path)"
+              printf '%s' "$digest" > "$(results.IMAGE_DIGEST.path)"
+              printf '%s@%s' "${OUTPUT_IMAGE%:*}" "$digest" > "$(results.IMAGE_REF.path)"
+              printf '%s' "$SOURCE_URL" > "$(results.CHAINS-GIT_URL.path)"
+              printf '%s' "$SOURCE_REVISION" > "$(results.CHAINS-GIT_COMMIT.path)"
+  workspaces:
+    - name: git-auth
+      optional: true
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: deltaglider-proxy-buildkit-bundle-resolver-verification
+  labels:
+    pipelines.openshift.io/runtime: generic
+    pipelines.openshift.io/strategy: docker
+    pipelines.openshift.io/used-by: build-cloud
+spec:
+  description: >-
+    No-op task used only to prove that Tekton's bundle resolver can retrieve
+    this exact digest before the native pipeline is pinned by a Component.
+  steps:
+    - name: verify
+      image: ghcr.io/tektoncd/plumbing/tkn@sha256:233de6c8b8583a34c2379fa98d42dba739146c9336e8d41b66030484357481ed
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+        privileged: false
+        readOnlyRootFilesystem: false
+        runAsGroup: 65532
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      script: |
+        #!/bin/sh
+        set -eu
+        printf '%s\n' 'bundle resolver verification task executed'
